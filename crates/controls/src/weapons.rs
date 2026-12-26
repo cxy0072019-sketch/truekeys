@@ -45,12 +45,23 @@ const FISHING_ROD: u32 = 0x6260_CDB7;
 // The research notes and the user's inventory dump identify this as the knife.
 // Its projectile fire type is genuine; it can also perform the native melee actions.
 const DUAL_USE_KNIFE: u32 = 0x7155_CD2C;
+// These hand-held items can report no firearm or ammo. Match the weapon
+// identifiers observed in hand, not the separate inventory entry IDs.
+const MOLOTOV: u32 = 0x5D20_01C8;
+const FLASH_GRENADE: u32 = 0x4D00_BD75;
+const STICKY_BOMB: u32 = 0x29D7_F359;
+const FRAG_GRENADE: u32 = 0x34C0_6751;
+
+fn native_throwable(weapon: u32) -> bool {
+    matches!(weapon, MOLOTOV | FLASH_GRENADE | STICKY_BOMB | FRAG_GRENADE)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseRange {
     Other,
     Melee,
     ThrowableMelee,
+    NativeThrow,
 }
 
 impl CloseRange {
@@ -58,6 +69,7 @@ impl CloseRange {
     // The dual-use knife gets the melee layer only outside aim so ATTACK throws it while aimed.
     pub fn melee_layer(self, gun: bool, aim: bool) -> bool {
         match self {
+            Self::NativeThrow => false,
             Self::ThrowableMelee => !aim,
             Self::Melee => true,
             Self::Other => !gun,
@@ -67,7 +79,7 @@ impl CloseRange {
     // For unaimed close-range weapons, consume the native mouse ATTACK rather than adding it to
     // the native F23 melee actions. Unarmed, gadgets and other layers keep their original behavior.
     pub fn exclusive(self, aim: bool) -> bool {
-        self != Self::Other && !aim
+        matches!(self, Self::Melee | Self::ThrowableMelee) && !aim
     }
 }
 
@@ -313,7 +325,9 @@ fn item_info(at: usize) -> Option<(usize, Item)> {
 /// The key an item goes on.
 pub fn classify(i: &Item) -> u8 {
     let slots = &i.slots[..i.nslots];
-    if i.weapon == DUAL_USE_KNIFE {
+    if native_throwable(i.weapon) {
+        6
+    } else if i.weapon == DUAL_USE_KNIFE {
         2
     } else if matches!(i.weapon, BINOCULARS | FLASHLIGHT | FISHING_ROD) {
         4
@@ -417,11 +431,13 @@ impl Slots {
         self.buckets.iter().flatten().find(|i| i.guid == guid).map(|i| i.firearm)
     }
 
-    /// Close-range weapons use the existing melee slot classification, with a specific dual-use
-    /// exception for the identified knife. Never classify all projectiles or all firearms as melee.
+    /// Decide whether the melee layer owns the attack. Slot selection alone cannot
+    /// distinguish a throwable from an unarmed or melee attack.
     pub fn close_range(&self, guid: (u64, u64)) -> CloseRange {
         self.buckets.iter().flatten().find(|i| i.guid == guid).map_or(CloseRange::Other, |i| {
-            if i.weapon == DUAL_USE_KNIFE {
+            if native_throwable(i.weapon) {
+                CloseRange::NativeThrow
+            } else if i.weapon == DUAL_USE_KNIFE {
                 CloseRange::ThrowableMelee
             } else if i.key == 2 && !i.firearm {
                 CloseRange::Melee
@@ -681,6 +697,74 @@ mod tests {
         assert_eq!(g, CloseRange::Other);
         assert!(g.melee_layer(false, false) && !g.exclusive(false));
         assert_eq!(s.close_range((999, 999)), CloseRange::Other);
+    }
+
+    #[test]
+    fn molotov_goes_to_throwables_even_without_a_projectile_flag() {
+        // Regression: the bottle had no firearm flag or ammo and ended up on 2.
+        let mut bottle = item(0, 0x5D20_01C8);
+        bottle.slots = [0, 1, 0, 0, 0, 0];
+        bottle.nslots = 2;
+        bottle.key = classify(&bottle);
+        assert_eq!(bottle.key, 6);
+        let mut knife = item(0, DUAL_USE_KNIFE);
+        knife.key = classify(&knife);
+        let mut slots = Slots::new();
+        slots.replace(alloc::vec![knife, bottle]);
+        assert_eq!(slots.pick(2), Some(Some(knife)));
+        assert_eq!(slots.pick(6), Some(Some(bottle)));
+        assert_eq!(slots.firearm(bottle.guid), Some(false));
+    }
+
+    #[test]
+    fn molotov_never_injects_melee_or_suppresses_native_attack() {
+        // Moving to slot 6 alone still lets a non-firearm fall through to [melee].
+        let bottle = item(6, 0x5D20_01C8);
+        let mut slots = Slots::new();
+        slots.replace(alloc::vec![bottle]);
+        let mode = slots.close_range(bottle.guid);
+        for aim in [false, true] {
+            assert!(!mode.melee_layer(false, aim));
+            assert!(!mode.exclusive(aim));
+        }
+        assert!(slots.close_range((0, 0)).melee_layer(false, false));
+    }
+
+    #[test]
+    fn grenade_and_sticky_bomb_ids_use_the_native_throw_action() {
+        // Recorded weapon IDs, not the inventory labels. Both tap and aim must
+        // stay with ATTACK even if the game reports no firearm or ammo flag.
+        for id in [0x4D00_BD75, 0x29D7_F359, 0x34C0_6751] {
+            let mut i = item(0, id);
+            i.slots = [0, 1, 0, 0, 0, 0];
+            i.nslots = 2;
+            i.key = classify(&i);
+            let mut s = Slots::new();
+            s.replace(alloc::vec![i]);
+            let mode = s.close_range(i.guid);
+            for aim in [false, true] {
+                assert!(!mode.melee_layer(false, aim), "melee for {id:x}");
+                assert!(!mode.exclusive(aim), "native attack suppressed for {id:x}");
+            }
+            assert_eq!(i.key, 6);
+            assert_eq!(s.pick(6), Some(Some(i)));
+            assert_eq!(s.firearm(i.guid), Some(false));
+        }
+    }
+
+    #[test]
+    fn throwables_do_not_claim_other_hand_items() {
+        // Regular knives and the gas can have similar hand and ammo metadata.
+        for id in [0x8852_F2F6, 0x3680_764E, 0x00AB_CDEF] {
+            let mut i = item(0, id);
+            i.slots = [0, 1, 0, 0, 0, 0];
+            i.nslots = 2;
+            i.key = classify(&i);
+            assert_eq!(i.key, 2);
+            let mut s = Slots::new();
+            s.replace(alloc::vec![i]);
+            assert_eq!(s.close_range(i.guid), CloseRange::Melee);
+        }
     }
 
     #[test]
