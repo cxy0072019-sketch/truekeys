@@ -980,7 +980,9 @@ pub fn state_view(model: &Model, state: &'static State) -> View {
                 continue;
             }
             let generic_route = b.words.is_empty() || expanded.iter().any(|w| action_of(w).is_none());
-            let applies = generic_route || classes.contains("*") || def == "*" || state.classes.iter().any(|c| classes.contains(c));
+            // A line written by "This state, live" belongs on its own page. Action
+            // classes are hints for inherited lines, not a reason to hide an edit.
+            let applies = name == own || generic_route || classes.contains("*") || def == "*" || state.classes.iter().any(|c| classes.contains(c));
             if !applies { continue; }
             let slot = keys.entry(b.key.clone()).or_default();
             let alias = !b.words.is_empty() && b.words.iter().all(|w| alias_target(w).is_some());

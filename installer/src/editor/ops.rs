@@ -80,6 +80,23 @@ pub fn add_action(doc: &Doc, state_id: &str, key: &str, action: &str, to: AddTo)
     let mut notes = Vec::new();
     match to {
         AddTo::Native => {
+            // The native picker also moves actions. Reuse the row move when a
+            // physical key and a dedicated internal key drive the same action.
+            let state = st(state_id)?;
+            for n in m.native.iter().filter(|n| !n.generated && !super::keys::is_internal_key(&n.key)) {
+                if !n.words.iter().any(|w| action_of(w).as_ref() == Some(&up)) {
+                    continue;
+                }
+                if paired_helpers(&m, state, &n.key).contains_key(&up) {
+                    let row = Row {
+                        kind: RowKind::Action(up),
+                        src: RowSrc::Native,
+                        when: String::new(),
+                        cat: super::model::category_of_word(&word),
+                    };
+                    return move_row(doc, state_id, &n.key, &row, &k);
+                }
+            }
             // Off any other key first (one key per action in [native]).
             for n in m.native.iter().rev().filter(|n| !key_eq(&n.key, &k) && !n.generated) {
                 if n.words.iter().any(|w| action_of(w).as_deref() == Some(up.as_str())) {
@@ -299,8 +316,16 @@ pub fn move_control(doc: &Doc, state_id: &str, control: &Control, from: &str, to
 
 fn fallback_binds(m: &Model, state: &State, key: &str) -> bool {
     let own = state.edit_section(m);
-    state.section_order(m).iter().filter(|name| name.as_str() != own).any(|name| {
-        m.section(name).is_some_and(|s| s.binds.iter().any(|b| key_eq(&b.key, key)))
+    // Deleting the winning line can expose either a duplicate in the same
+    // section or an inherited binding. Keep an empty override in both cases.
+    state.section_order(m).iter().any(|name| {
+        m.section(name).is_some_and(|s| {
+            let mut matches = s.binds.iter().filter(|b| key_eq(&b.key, key));
+            if name == own {
+                matches.next(); // skip the key being cleared
+            }
+            matches.next().is_some()
+        })
     })
 }
 
@@ -661,8 +686,9 @@ pub fn reset_key(doc: &Doc, default: &Doc, state_id: &str, key: &str) -> OpResul
             d.insert_lines(at, &def_raw);
         }
         m = Model::build(&d);
-        // a moved copy of what came back (the same words on another key, not in the default) goes
-        for w in &def_words {
+        // Remove moved copies of restored bindings. Empty lines only mask their
+        // own keys, so clearing one of those can restore an unrelated action.
+        for w in def_words.iter().filter(|w| !w.is_empty()) {
             let Some(s2) = m.section(name) else { break };
             let dup: Vec<usize> = s2
                 .binds
@@ -847,6 +873,64 @@ mod tests {
         assert!(!d.text().lines().any(|l|l.starts_with("F24 =") || l.contains("key:F24")),"parking key left behind");
         assert!(Model::build(&d).issues.is_empty());
     }
+    #[test]
+    fn accept_actions_added_to_enter_stay_visible_after_reopening() {
+        // #222: menu actions can also be used by interactions outside the menu.
+        let input = def();
+        let accept = ["FRONTEND_ACCEPT", "GAME_MENU_ACCEPT", "MAP_MENU_ACCEPT"];
+        for state in super::super::model::STATES {
+            let page = state.id;
+            let mut d = input.clone();
+            for action in accept {
+                d = add_action(&d, page, "Enter", action, AddTo::Section).unwrap().0;
+            }
+            let saved = Doc::parse(&d.text());
+            let rows = rows_of(&saved, page, "Enter");
+            for action in accept {
+                assert!(rows.iter().any(|r| r.kind == RowKind::Action(action.into())), "{page} lost {action}");
+            }
+            if page != "menu" {
+                assert_eq!(route(&saved, "menu", "Enter"), route(&input, "menu", "Enter"));
+            }
+            let reset = reset_key(&saved, &input, page, "Enter").unwrap().0;
+            assert_eq!(route(&reset, page, "Enter"), route(&input, page, "Enter"), "{page}");
+        }
+    }
+
+    #[test]
+    fn native_picker_keeps_the_dedicated_helper_and_its_route() {
+        let input = def();
+        for page in ["foot", "parachute", "lockpick"] {
+            let moved = add_action(&input, page, "Mouse4", "SPECIAL_ABILITY", AddTo::Native).unwrap().0;
+            focus_moved(&moved, page);
+            let same = add_action(&moved, page, "Mouse4", "SPECIAL_ABILITY", AddTo::Native).unwrap().0;
+            assert_eq!(same.text(), moved.text());
+            let reset = reset_key(&moved, &input, page, "CapsLock").unwrap().0;
+            assert_eq!(route(&reset, page, "CapsLock"), ["key:F14"]);
+            assert!(native_line(&reset, "F14", "SPECIAL_ABILITY").is_some());
+            assert!(native_line(&reset, "Mouse4", "SPECIAL_ABILITY").is_none());
+        }
+    }
+
+    #[test]
+    fn clearing_a_winning_duplicate_never_reactivates_or_erases_earlier_lines() {
+        let d = Doc::parse("[foot : -]\nG = key:F13 # dormant line\nG = JUMP # active\n");
+        let row = rows_of(&d, "foot", "G").remove(0);
+        for cleared in [clear_key(&d, "foot", "G").unwrap().0, remove_row(&d, "foot", "G", &row).unwrap().0] {
+            assert!(route(&cleared, "foot", "G").is_empty());
+            assert!(cleared.text().contains("G = key:F13 # dormant line"));
+        }
+    }
+
+    #[test]
+    fn resetting_a_blocked_key_keeps_unrelated_empty_overrides() {
+        let default = Doc::parse("[common]\nQ = JUMP\nK = COVER\n[foot]\nQ =\n");
+        let current = Doc::parse("[common]\nQ = JUMP\nK = COVER\n[foot]\nQ = JUMP\nK =  # keep blocked\n");
+        let result = reset_key(&current, &default, "foot", "Q").unwrap().0;
+        assert!(route(&result, "foot", "K").is_empty());
+        assert!(result.text().contains("K =  # keep blocked"));
+    }
+
     #[test]
     fn parachute_and_lockpick_roundtrip_both_interaction_paths() {
         for st in ["parachute","lockpick"] {
