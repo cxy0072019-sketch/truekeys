@@ -1184,7 +1184,7 @@ mod tests {
         let car = state_view(&m, state("car").unwrap());
         assert_eq!(label(&car, "A"), "Steer left");
         assert_eq!(label(&car, "Q"), "Radio menu");
-        assert_eq!(label(&car, "G"), "Vehicle horn");
+        assert_eq!(label(&car, "G"), "Acts as G (Vehicle horn)");
         let radio = state_view(&m, state("radio").unwrap());
         assert_eq!(label(&radio, "Mouse2"), "Radio rail (hold)");
         let menu = state_view(&m, state("menu").unwrap());
