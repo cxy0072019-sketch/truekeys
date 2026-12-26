@@ -2182,11 +2182,7 @@ mod game {
                 Some(None) => k.hand = None,
                 None => gun = k.hand.is_some_and(|h| h.1),
             }
-            // Use the live hand GUID, or the already cached hand on a transient unreadable frame.
-            // Never use a stale cached item when a different readable GUID is in the hand.
-            if let Some(g) = raw.unwrap_or_else(|| k.hand.map(|h| h.0)) {
-                close_range = k.slots.close_range(g);
-            }
+            close_range = k.slots.observe_right(raw);
         }
         if pool_shot != k.pool_shot {
             k.pool_shot = pool_shot;

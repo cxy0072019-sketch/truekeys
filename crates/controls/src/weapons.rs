@@ -62,6 +62,7 @@ pub enum CloseRange {
     Melee,
     ThrowableMelee,
     NativeThrow,
+    AwaitingInventory,
 }
 
 impl CloseRange {
@@ -69,7 +70,7 @@ impl CloseRange {
     // The dual-use knife gets the melee layer only outside aim so ATTACK throws it while aimed.
     pub fn melee_layer(self, gun: bool, aim: bool) -> bool {
         match self {
-            Self::NativeThrow => false,
+            Self::NativeThrow | Self::AwaitingInventory => false,
             Self::ThrowableMelee => !aim,
             Self::Melee => true,
             Self::Other => !gun,
@@ -204,11 +205,12 @@ pub struct Slots {
     pub active: u8,
     pub cursor: [usize; 8],
     pub synced_ms: u64,
+    last_right: Option<Guid>,
 }
 
 impl Slots {
     pub const fn new() -> Self {
-        Slots { buckets: [const { Vec::new() }; 8], active: 1, cursor: [0; 8], synced_ms: 0 }
+        Slots { buckets: [const { Vec::new() }; 8], active: 1, cursor: [0; 8], synced_ms: 0, last_right: None }
     }
 }
 
@@ -431,10 +433,22 @@ impl Slots {
         self.buckets.iter().flatten().find(|i| i.guid == guid).map(|i| i.firearm)
     }
 
+    /// Keep the last readable hand through a failed component read. An explicit
+    /// empty hand clears it immediately, even when the inventory has not updated.
+    pub fn observe_right(&mut self, raw: Option<Option<Guid>>) -> CloseRange {
+        if let Some(hand) = raw {
+            self.last_right = hand;
+        }
+        self.last_right.map_or(CloseRange::Other, |g| self.close_range(g))
+    }
+
     /// Decide whether the melee layer owns the attack. Slot selection alone cannot
     /// distinguish a throwable from an unarmed or melee attack.
     pub fn close_range(&self, guid: (u64, u64)) -> CloseRange {
-        self.buckets.iter().flatten().find(|i| i.guid == guid).map_or(CloseRange::Other, |i| {
+        if guid == (0, 0) {
+            return CloseRange::Other;
+        }
+        self.buckets.iter().flatten().find(|i| i.guid == guid).map_or(CloseRange::AwaitingInventory, |i| {
             if native_throwable(i.weapon) {
                 CloseRange::NativeThrow
             } else if i.weapon == DUAL_USE_KNIFE {
@@ -696,7 +710,7 @@ mod tests {
         let g = s.close_range(gadget.guid);
         assert_eq!(g, CloseRange::Other);
         assert!(g.melee_layer(false, false) && !g.exclusive(false));
-        assert_eq!(s.close_range((999, 999)), CloseRange::Other);
+        assert_eq!(s.close_range((999, 999)), CloseRange::AwaitingInventory);
     }
 
     #[test]
@@ -765,6 +779,40 @@ mod tests {
             s.replace(alloc::vec![i]);
             assert_eq!(s.close_range(i.guid), CloseRange::Melee);
         }
+    }
+
+    #[test]
+    fn an_equipped_item_waiting_for_the_inventory_is_not_an_empty_hand() {
+        let mut s = Slots::new();
+        let grenade = item(6, FRAG_GRENADE);
+        let old = item(2, DUAL_USE_KNIFE);
+        s.replace(alloc::vec![old]);
+        assert!(s.close_range(old.guid).melee_layer(true, false));
+        // The new hand can be visible several frames before the inventory scan.
+        for aim in [false, true] {
+            let pending = s.close_range(grenade.guid);
+            assert!(!pending.melee_layer(false, aim), "unindexed item generated a melee action");
+            assert!(!pending.exclusive(aim));
+        }
+        s.replace(alloc::vec![grenade]);
+        assert_eq!(s.close_range(grenade.guid), CloseRange::NativeThrow);
+    }
+
+    #[test]
+    fn one_failed_read_cannot_resurrect_the_previous_knife() {
+        let mut s = Slots::new();
+        let knife = item(2, DUAL_USE_KNIFE);
+        let bottle = item(6, MOLOTOV);
+        s.replace(alloc::vec![knife]);
+        assert_eq!(s.observe_right(Some(Some(knife.guid))), CloseRange::ThrowableMelee);
+        assert_eq!(s.observe_right(Some(Some(bottle.guid))), CloseRange::AwaitingInventory);
+        assert_eq!(s.observe_right(None), CloseRange::AwaitingInventory);
+        s.replace(alloc::vec![bottle]);
+        assert_eq!(s.observe_right(None), CloseRange::NativeThrow);
+        assert!(s.observe_right(Some(None)).melee_layer(false, false));
+        assert_eq!(s.observe_right(None), CloseRange::Other);
+        s.replace(alloc::vec![knife]);
+        assert!(s.observe_right(Some(Some(knife.guid))).exclusive(false));
     }
 
     #[test]
