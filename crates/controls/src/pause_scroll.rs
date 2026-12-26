@@ -28,7 +28,7 @@ pub fn active(read: impl Fn(usize, u32) -> bool) -> bool {
 /// Explicit axis mappings and user wheel actions take precedence.
 pub fn axis(cfg: &Config, chain: &[usize], held: &[u16]) -> Option<f32> {
     if held.is_empty()
-        || cfg.keybind.iter().any(|(action, _)| action == "FRONTEND_RIGHT_AXIS_Y")
+        || cfg.keybind.iter().any(|(action, _)| action.trim_end_matches(['-', '+']) == "FRONTEND_RIGHT_AXIS_Y")
         || chain.iter().any(|&index| {
             cfg.sections[index].binds.iter().any(|(_, targets)| {
                 targets.iter().any(|t| matches!(&t.what, What::Action(a, _, _) if a == "FRONTEND_RIGHT_AXIS_Y"))
@@ -112,6 +112,19 @@ mod tests {
             let (cfg, notes) = Config::parse(&text);
             assert!(notes.is_empty(), "{notes:?}");
             assert_eq!(axis(&cfg, &cfg.chain("menu", false), &[WHEEL_UP]), None);
+        }
+    }
+
+    #[test]
+    fn a_native_binding_on_either_half_owns_the_axis() {
+        for axis_name in ["FRONTEND_RIGHT_AXIS_Y", "FRONTEND_RIGHT_AXIS_Y-", "ID_189+"] {
+            let text = alloc::format!("[native]\nI = FRONTEND_UP\nK = {axis_name}\n[menu : -]\nWheelUp = key:I\n");
+            let (cfg, notes) = Config::parse(&text);
+            assert!(notes.is_empty(), "{notes:?}");
+            let menu = cfg.chain("menu", false);
+            for key in [key_code("I").unwrap(), WHEEL_UP] {
+                assert_eq!(axis(&cfg, &menu, &[key]), None, "{axis_name}");
+            }
         }
     }
 

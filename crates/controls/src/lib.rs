@@ -2048,6 +2048,7 @@ mod game {
                 }
             }
         }
+        let menu_changed = (state == "menu") != (k.state == "menu");
         if state != k.state || (in_vehicle && kind != k.kind) {
             let l = alloc::format!("STATE {state}{}", if in_vehicle { alloc::format!(" (kind {kind})") } else { String::new() });
             k.log.line(&l);
@@ -2066,13 +2067,13 @@ mod game {
         hooks::learn::set_tracking(hooks::learn::PAUSE_READS, watch_tabs);
         let pause_tab = watch_tabs && crate::pause_scroll::active(hooks::learn::read_within);
         let on_map = state == "menu" && !pause_tab && k.installed_map && crate::worldmap::open(now, 300);
-        if pause_tab != k.pause_tab {
-            if wheel_pending {
-                let fresh = if focus.is_some() && !pad_mode { wheel } else { 0 };
-                crate::discard_old_wheel(fresh, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
-            }
-            k.pause_tab = pause_tab;
+        // Map zoom consumes raw deltas. Its queued key presses must not scroll
+        // another page or cycle weapons when the player leaves the menu.
+        if wheel_pending && (menu_changed || on_map != k.map_open || pause_tab != k.pause_tab) {
+            let fresh = if focus.is_some() && !pad_mode { wheel } else { 0 };
+            crate::discard_old_wheel(fresh, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
         }
+        k.pause_tab = pause_tab;
         let mut map_click: Option<u16> = None;
         if on_map && !k.map_open {
             crate::worldmap::reset_cursor();
