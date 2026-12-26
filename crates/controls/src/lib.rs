@@ -65,6 +65,33 @@ mod vodka;
 #[cfg(not(test))]
 static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Drop a previous page's wheel keys and release them for one frame.
+/// Keep only a fresh sample taken on the frame that changed pages.
+fn discard_old_wheel(
+    fresh: i32,
+    held: &mut alloc::vec::Vec<u16>,
+    queue: &mut i32,
+    until: &mut [u64; 2],
+    next: &mut u64,
+) {
+    held.retain(|&key| !matches!(key, config::WHEEL_UP | config::WHEEL_DOWN));
+    *queue = fresh.clamp(-2, 2);
+    *until = [0; 2];
+    *next = 0;
+}
+
+#[test]
+fn changing_page_preserves_only_the_new_wheel_sample() {
+    for (fresh, expected) in [(0, 0), (-1, -1), (1, 1), (-5, -2), (3, 2)] {
+        let other = config::key_code("I").unwrap();
+        let mut held = alloc::vec![config::WHEEL_UP, other, config::WHEEL_DOWN];
+        let (mut queue, mut until, mut next) = (1, [1120, 1080], 1250);
+        discard_old_wheel(fresh, &mut held, &mut queue, &mut until, &mut next);
+        assert_eq!(held, [other]);
+        assert_eq!((queue, until, next), (expected, [0, 0], 0));
+    }
+}
+
 /// The navigation key a numpad key doubles as with NumLock off (Num6 = Right, Num0 = Insert, ...).
 /// Some hosts put an arrow / navigation press in the game's keyboard table as this numpad key too.
 pub(crate) fn numpad_twin(numpad: u16) -> Option<u16> {
@@ -1844,6 +1871,7 @@ mod game {
         let wheel_sample = WHEEL.swap(0, Ordering::Relaxed);
         let wheel_delta = (wheel_sample >> 32) as i32;
         let wheel = wheel_sample as i32;
+        let wheel_pending = k.wheel_queue != 0 || now < k.wheel_next;
         if wheel != 0 {
             if k.wheel_queue.signum() != wheel.signum() {
                 k.wheel_queue = 0;
@@ -2018,13 +2046,9 @@ mod game {
         let pause_tab = watch_tabs && crate::pause_scroll::active(hooks::learn::read_within);
         let on_map = state == "menu" && !pause_tab && k.installed_map && crate::worldmap::open(now, 300);
         if pause_tab != k.pause_tab {
-            // A queued notch belongs to the old screen. Never let it select
-            // a weapon, or scroll the page just opened by the player.
-            if wheel == 0 {
-                k.wheel_until = [0; 2];
-                k.wheel_queue = 0;
-                k.wheel_next = 0;
-                held.retain(|&code| !matches!(code, config::WHEEL_UP | config::WHEEL_DOWN));
+            if wheel_pending {
+                let fresh = if focus.is_some() && !pad_mode { wheel } else { 0 };
+                crate::discard_old_wheel(fresh, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
             }
             k.pause_tab = pause_tab;
         }
