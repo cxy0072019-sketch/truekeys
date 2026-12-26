@@ -77,10 +77,74 @@ impl CloseRange {
         }
     }
 
-    // For unaimed close-range weapons, consume the native mouse ATTACK rather than adding it to
-    // the native F23 melee actions. Unarmed, gadgets and other layers keep their original behavior.
+    // A generic slot also holds tools. Only the confirmed dual-use knife
+    // needs its native throw suppressed outside aim.
     pub fn exclusive(self, aim: bool) -> bool {
-        matches!(self, Self::Melee | Self::ThrowableMelee) && !aim
+        self == Self::ThrowableMelee && !aim
+    }
+}
+
+/// A dual-use knife must not switch from a swing to a throw (or vice versa)
+/// between one attack press and its release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressOwner {
+    Native,
+    Swing,
+    Spent,
+}
+
+#[derive(Default)]
+pub struct AttackPress(Option<(u16, PressOwner)>);
+
+impl AttackPress {
+    /// The two optional results suppress the native attack and the melee alias,
+    /// respectively. Only claim a plain, dedicated alias on the attack button.
+    pub fn step(&mut self, cfg: &crate::config::Config, held: &[u16], range: CloseRange,
+                aim: bool, active: bool) -> (Option<u16>, Option<u16>) {
+        use crate::config::{is_mouse_button, What};
+        let previous = self.0.take();
+        if !active || (previous.is_none() && matches!(range, CloseRange::Other | CloseRange::Melee))
+            || !held.iter().any(|&c| is_mouse_button(c))
+        {
+            return (None, None);
+        }
+        let Some(code) = cfg.keybind.iter().find_map(|(name, c)| {
+            (name == "ATTACK" && is_mouse_button(*c) && held.contains(c)).then_some(*c)
+        }) else { return (None, None) };
+        let Some((_, targets)) = cfg.sections.iter().find(|s| s.name == "melee")
+            .and_then(|s| s.binds.iter().find(|(c, _)| *c == code)) else { return (None, None) };
+        let [t] = targets.as_slice() else { return (None, None) };
+        let What::Key(alias) = t.what else { return (None, None) };
+        if t.toggle || t.tap || t.short || t.hold {
+            return (None, None);
+        }
+        let mut is_swing = false;
+        for (name, key) in &cfg.keybind {
+            if *key == alias {
+                if !name.starts_with("MELEE_") {
+                    return (None, None);
+                }
+                is_swing |= name == "MELEE_ATTACK" || name == "MELEE_ATTACK_LIGHT";
+            }
+        }
+        if !is_swing {
+            return (None, None);
+        }
+        let swing = range.exclusive(aim);
+        let owner = match previous.filter(|(c, _)| *c == code).map(|p| p.1) {
+            Some(PressOwner::Swing) if !swing => PressOwner::Spent,
+            Some(owner) => owner,
+            None if swing => PressOwner::Swing,
+            None if matches!(range, CloseRange::ThrowableMelee | CloseRange::NativeThrow
+                | CloseRange::AwaitingInventory) => PressOwner::Native,
+            _ => return (None, None),
+        };
+        self.0 = Some((code, owner));
+        match owner {
+            PressOwner::Native => (None, Some(code)),
+            PressOwner::Swing => (Some(code), None),
+            PressOwner::Spent => (Some(code), Some(code)),
+        }
     }
 }
 
@@ -701,7 +765,7 @@ mod tests {
         assert!(!k.melee_layer(false, true));
         let b = s.close_range(bat.guid);
         assert_eq!(b, CloseRange::Melee);
-        assert!(b.melee_layer(false, false) && b.exclusive(false));
+        assert!(b.melee_layer(false, false) && !b.exclusive(false));
         assert!(b.melee_layer(false, true) && !b.exclusive(true));
         let f = s.close_range(firearm.guid);
         assert_eq!(f, CloseRange::Other);
@@ -813,6 +877,91 @@ mod tests {
         assert_eq!(s.observe_right(None), CloseRange::Other);
         s.replace(alloc::vec![knife]);
         assert!(s.observe_right(Some(Some(knife.guid))).exclusive(false));
+    }
+
+
+    fn stock() -> crate::config::Config {
+        let (cfg, notes) = crate::config::Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        cfg
+    }
+
+    #[test]
+    fn attack_guard_aim_release_does_not_add_a_swing() {
+        let cfg = stock();
+        let key = crate::config::key_code("Mouse1").unwrap();
+        for first in [CloseRange::ThrowableMelee, CloseRange::NativeThrow, CloseRange::AwaitingInventory] {
+            let mut press = AttackPress::default();
+            let release = first == CloseRange::ThrowableMelee;
+            assert_eq!(press.step(&cfg, &[key], first, release, true), (None, Some(key)));
+            for next in [CloseRange::ThrowableMelee, CloseRange::Other, CloseRange::Melee] {
+                assert_eq!(press.step(&cfg, &[key], next, false, true), (None, Some(key)));
+            }
+            assert_eq!(press.step(&cfg, &[], CloseRange::Other, false, true), (None, None));
+            assert_eq!(press.step(&cfg, &[key], CloseRange::ThrowableMelee, false, true), (Some(key), None));
+        }
+    }
+
+    #[test]
+    fn attack_guard_pressing_aim_while_swinging_does_not_throw() {
+        let cfg = stock();
+        let key = crate::config::key_code("Mouse1").unwrap();
+        let mut press = AttackPress::default();
+        assert_eq!(press.step(&cfg, &[key], CloseRange::ThrowableMelee, false, true), (Some(key), None));
+        assert_eq!(press.step(&cfg, &[key], CloseRange::ThrowableMelee, true, true), (Some(key), Some(key)));
+        // Once the swing ended, neither holding nor tapping aim restarts it.
+        assert_eq!(press.step(&cfg, &[key], CloseRange::ThrowableMelee, false, true), (Some(key), Some(key)));
+        assert_eq!(press.step(&cfg, &[key], CloseRange::NativeThrow, false, true), (Some(key), Some(key)));
+        assert_eq!(press.step(&cfg, &[key], CloseRange::Other, false, false), (None, None));
+        assert_eq!(press.step(&cfg, &[key], CloseRange::NativeThrow, false, true), (None, Some(key)));
+    }
+
+    #[test]
+    fn attack_guard_only_claims_the_matching_native_attack_and_a_dedicated_alias() {
+        let from = |t:&str| crate::config::Config::parse(t).0;
+        let cfg = from("[native]
+Mouse4 = ATTACK
+Mouse1 = RELOAD
+F18 = MELEE_ATTACK
+[melee : -]
+Mouse4 = key:F18
+Mouse1 = key:F18
+");
+        let act = crate::config::key_code("Mouse4").unwrap();
+        let reload = crate::config::key_code("Mouse1").unwrap();
+        let mut press = AttackPress::default();
+        assert_eq!(press.step(&cfg, &[reload], CloseRange::ThrowableMelee, false, true), (None, None));
+        assert_eq!(press.step(&cfg, &[act,reload], CloseRange::ThrowableMelee, false, true), (Some(act), None));
+        let mixed = from("[native]
+Mouse4 = ATTACK
+F18 = MELEE_ATTACK
+[melee : -]
+Mouse4 = key:F18 key:J
+");
+        assert_eq!(press.step(&mixed, &[act], CloseRange::ThrowableMelee, false, true), (None, None));
+        assert_eq!(press.step(&cfg, &[act], CloseRange::Other, false, true), (None, None));
+        assert_eq!(press.step(&cfg, &[act], CloseRange::Melee, false, true), (None, None));
+    }
+    #[test]
+    fn attack_guard_releases_on_context_change_and_respects_composite_bindings() {
+        let cfg = stock();
+        let key = crate::config::key_code("Mouse1").unwrap();
+        let mut press = AttackPress::default();
+        for _ in 0..8 {
+            assert_eq!(press.step(&cfg, &[key], CloseRange::ThrowableMelee, false, true), (Some(key), None));
+            assert_eq!(press.step(&cfg, &[key], CloseRange::ThrowableMelee, true, false), (None, None));
+            assert_eq!(press.step(&cfg, &[key], CloseRange::ThrowableMelee, true, true), (None, Some(key)));
+            assert_eq!(press.step(&cfg, &[], CloseRange::Other, false, true), (None, None));
+        }
+        for (actions, targets) in [
+            ("MELEE_ATTACK RELOAD", "key:F18"), ("RELOAD", "key:F18"),
+            ("MELEE_ATTACK", "tap:key:F18"), ("MELEE_ATTACK", "hold:key:F18"),
+        ] {
+            let ini = alloc::format!("[native]\nMouse1 = ATTACK\nF18 = {actions}\n[melee : -]\nMouse1 = {targets}\n");
+            let (cfg, notes) = crate::config::Config::parse(&ini);
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(press.step(&cfg, &[key], CloseRange::ThrowableMelee, false, true), (None, None));
+        }
     }
 
     #[test]

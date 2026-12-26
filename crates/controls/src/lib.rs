@@ -551,6 +551,7 @@ mod game {
         hand_raw: Option<Option<(u64, u64)>>,
         hand_dumped: Vec<(u64, u64)>,
         melee: bool,
+        attack_press: crate::weapons::AttackPress,
         pool_shot: bool,
         pool_cue: bool,
         pool_stick: crate::pool::Cue,
@@ -2380,12 +2381,13 @@ mod game {
                 }
             }
         }
-        // The normal no-gun layer also covers the dual-use knife outside aim; while aimed,
-        // the knife keeps native ATTACK so it can be thrown. Ordinary close-range weapons
-        // remain melee both ways. The wheel and phone retain their existing priorities.
-        let melee = state == "foot" && close_range.melee_layer(gun, aim)
-            && !wheel_key && !phone_here && k.cfg.has_section("melee");
-        let exclusive_melee = melee && close_range.exclusive(aim);
+        let melee_ready = state == "foot" && !wheel_key && !phone_here && k.cfg.has_section("melee");
+        let melee = melee_ready && close_range.melee_layer(gun, aim);
+        let (skip_native, skip_alias) = k.attack_press.step(
+            &k.cfg, &held, close_range, aim,
+            melee_ready && focus.is_some() && !pad_mode && !minigame && !k.pressure_held
+                && !pool_ball && !pool_cue && !pool_shot && !k.fishing_active,
+        );
         if melee != k.melee {
             k.melee = melee;
             k.log.line(if melee { "MELEE [melee] in front (left click punches / swings)" } else { "MELEE native attack: no automatic melee layer" });
@@ -2558,6 +2560,12 @@ mod game {
                 continue;
             }
             let Some(targets) = k.cfg.lookup(&chain, code) else { continue };
+            if skip_alias == Some(code) && melee && chain.iter().find_map(|&i| {
+                let section = &k.cfg.sections[i];
+                section.binds.iter().any(|(c, _)| *c == code).then_some(section.name.as_str())
+            }) == Some("melee") {
+                continue;
+            }
             let pressed = !k.down.get(&code).copied().unwrap_or(false);
             if pressed {
                 new_presses.push((code, targets.to_vec()));
@@ -2692,10 +2700,10 @@ mod game {
         // Nor while the weapon wheel is open (and a moment after its key is let go): its clicks
         // pick items, they don't also shoot or aim behind it.
         let wheel_open = wheel_key || now.saturating_sub(k.wheel_key_ms) < 300;
-        // Unarmed and gadgets keep the original additive [melee] behavior. When a close-range
-        // weapon is equipped outside aim, a mouse key explicitly bound by [melee] replaces its
-        // native ATTACK/DRAW_WEAPON input, rather than also throwing the weapon.
-        let layer_binds = |c: u16| layers.iter().any(|n| (n != "melee" || exclusive_melee) && k.cfg.binds_in(n, c))
+        // A dedicated swing owns the attack mouse button until release.
+        // Other mouse bindings retain their native behavior.
+        let layer_binds = |c: u16| skip_native == Some(c)
+            || layers.iter().any(|n| n != "melee" && k.cfg.binds_in(n, c))
             || (wheel_open && k.cfg.binds_in("wheel", c));
         // The open pressure meter at zero: a held button that natively presses a pressure action is
         // let go for the game (a real release), and pressed again when the meter comes back up. The
@@ -3907,6 +3915,7 @@ mod game {
                 hand_raw: None,
                 hand_dumped: Vec::new(),
                 melee: false,
+                attack_press: Default::default(),
                 pool_shot: false,
                 pool_cue: false,
                 pool_stick: Default::default(),
