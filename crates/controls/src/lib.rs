@@ -594,6 +594,7 @@ mod game {
         hand_dumped: Vec<(u64, u64)>,
         melee: bool,
         interaction_presses: crate::interaction::Presses,
+        attack_press: crate::weapons::AttackPress,
         pool_shot: bool,
         pool_cue: bool,
         pool_stick: crate::pool::Cue,
@@ -2220,6 +2221,7 @@ mod game {
         // A firearm in the right hand (weapons.rs): read every tick on foot, so holstering and the
         // game's own equips count. An item not among the carried weapons yet reads them again.
         let mut gun = false;
+        let mut close_range = crate::weapons::CloseRange::Other;
         if k.weapons_ok && state == "foot" && base != 0 {
             let raw = crate::weapons::in_hand(base);
             if raw != k.hand_raw {
@@ -2258,6 +2260,7 @@ mod game {
                 Some(None) => k.hand = None,
                 None => gun = k.hand.is_some_and(|h| h.1),
             }
+            close_range = k.slots.observe_right(raw);
         }
         if pool_shot != k.pool_shot {
             k.pool_shot = pool_shot;
@@ -2499,14 +2502,16 @@ mod game {
                 }
             }
         }
-        // [melee]: on foot while no firearm is in hand (unarmed, a melee weapon, a throwable), behind
-        // every other layer. Its left button adds the punches to the native one (which keeps
-        // pressing); with a gun out the native left button only shoots. Not while the wheel or the
-        // phone has the mouse.
-        let melee = !viewfinder && state == "foot" && !gun && !wheel_key && !phone_here && k.cfg.has_section("melee");
+        let melee_ready = !viewfinder && state == "foot" && !wheel_key && !phone_here && k.cfg.has_section("melee");
+        let melee = melee_ready && close_range.melee_layer(gun, aim);
+        let (skip_native, skip_alias) = k.attack_press.step(
+            &k.cfg, &held, close_range, aim,
+            melee_ready && focus.is_some() && !pad_mode && !minigame && !k.pressure_held
+                && !pool_ball && !pool_cue && !pool_shot && !k.fishing_active,
+        );
         if melee != k.melee {
             k.melee = melee;
-            k.log.line(if melee { "MELEE no firearm in hand: [melee] in front (left click punches / swings)" } else { "MELEE firearm in hand: left click only shoots" });
+            k.log.line(if melee { "MELEE [melee] in front (left click punches / swings)" } else { "MELEE native attack: no automatic melee layer" });
         }
         if melee {
             layers.insert(0, String::from("melee"));
@@ -2688,7 +2693,9 @@ mod game {
             }
             let pressed = !k.down.get(&code).copied().unwrap_or(false);
             if pressed && watch_interactions {
-                if let Some(label) = k.interaction_presses.press(&k.cfg, &chain, &runtime::INTERACTIONS, code, now) {
+                if let Some(label) = k.interaction_presses.press_with_swing(
+                    &k.cfg, &chain, &runtime::INTERACTIONS, code, now, skip_native,
+                ) {
                     if k.interaction_presses.awaiting_release_for(code) {
                         host::log::line(format_args!("truekeys: {label} prompt, melee only on short release"));
                     } else {
@@ -2698,6 +2705,11 @@ mod game {
             }
             let Some(targets) = crate::picker::route(&k.cfg, code, k.picker_open,
                 k.interaction_presses.lookup(&k.cfg, &chain, code)) else { continue };
+            if skip_alias == Some(code) && k.cfg.lookup_with_source(&chain, code)
+                .is_some_and(|(source, _)| source == "melee")
+            {
+                continue;
+            }
             if pressed {
                 new_presses.push((code, targets.to_vec()));
                 if targets.iter().any(|t| t.toggle) {
@@ -2841,8 +2853,12 @@ mod game {
         // Nor while the weapon wheel is open (and a moment after its key is let go): its clicks
         // pick items, they don't also shoot or aim behind it.
         let wheel_open = wheel_key || now.saturating_sub(k.wheel_key_ms) < 300;
-        // [melee] only adds to the native left button (its other actions: photos, minigames, the gym).
-        let layer_binds = |c: u16| layers.iter().any(|n| n != "melee" && k.cfg.binds_in(n, c)) || (wheel_open && k.cfg.binds_in("wheel", c));
+        // A dedicated swing owns the attack mouse button until release.
+        // Other mouse bindings retain their native behavior.
+        let skip_native = k.interaction_presses.unclaimed_attack(skip_native);
+        let layer_binds = |c: u16| skip_native == Some(c)
+            || layers.iter().any(|n| n != "melee" && k.cfg.binds_in(n, c))
+            || (wheel_open && k.cfg.binds_in("wheel", c));
         // The open pressure meter at zero: a held button that natively presses a pressure action is
         // let go for the game (a real release), and pressed again when the meter comes back up. The
         // same at the bottom of a rep (the meter came down and turns back up), briefly: the way up
@@ -2899,7 +2915,7 @@ mod game {
         let mut door_press = None;
         if k.door.ready() {
             for &key in &held {
-                if k.down.get(&key).copied().unwrap_or(false) || layer_binds(key) {
+                if k.down.get(&key).copied().unwrap_or(false) || layer_binds(key) || skip_alias == Some(key) {
                     continue;
                 }
                 let src = crate::door::source(&k.cfg, &chain, key, &k.interaction_presses);
@@ -4113,6 +4129,7 @@ mod game {
                 hand_dumped: Vec::new(),
                 melee: false,
                 interaction_presses: Default::default(),
+                attack_press: Default::default(),
                 pool_shot: false,
                 pool_cue: false,
                 pool_stick: Default::default(),
