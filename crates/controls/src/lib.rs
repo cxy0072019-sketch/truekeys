@@ -2337,8 +2337,8 @@ mod game {
             held.retain(|&code| code != 0x09);
         }
         let picker_was = k.picker_open;
-        let picker_ready = world && state == "foot" && shop_ready && !shop_accept
-            && !held.contains(&0xA2); // Left Ctrl cancels by default.
+        let picker_ready = world && state == "foot" && shop_ready && !shop_accept && !pad_mode
+            && !crate::picker::cancel_held(&k.cfg, &held);
         if !picker_ready {
             k.picker_open = false;
             k.picker_scan_at = 0;
@@ -2680,7 +2680,7 @@ mod game {
             focus.is_some(),
             &tap_hold_held,
             |c| k.down.get(&c).copied().unwrap_or(false),
-            |c| k.cfg.lookup(&chain, c),
+            |c| crate::picker::wheel_targets(&k.cfg, &chain, c, k.picker_open),
         );
         for t in &tap_hold_step.held {
             match &t.what {

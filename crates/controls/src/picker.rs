@@ -2,6 +2,11 @@
 
 use crate::config::{Config, Target, WeaponOp, What, WHEEL_DOWN, WHEEL_UP};
 
+/// A cancel press can precede the widget disappearing by a frame.
+pub fn cancel_held(cfg: &Config, held: &[u16]) -> bool {
+    !held.is_empty() && cfg.keybind.iter().any(|(action, key)| action == "GAME_MENU_CANCEL" && held.contains(key))
+}
+
 /// The picker stays on foot. Borrow only the menu wheel while it owns the selection.
 pub fn wheel_targets<'a>(cfg: &'a Config, chain: &[usize], code: u16, open: bool) -> Option<&'a [Target]> {
     let original = cfg.lookup(chain, code)?;
@@ -47,6 +52,29 @@ mod tests {
         }
         let key = crate::config::key_code("Q").unwrap();
         assert_eq!(wheel_targets(&cfg, &foot, key, true), cfg.lookup(&foot, key));
+    }
+
+    #[test]
+    fn picker_cancel_follows_the_native_layout() {
+        let key = |name| crate::config::key_code(name).unwrap();
+        let stock = Config::parse(include_str!("../../../config/truekeys.ini")).0;
+        assert!(cancel_held(&stock, &[key("LCtrl")]));
+        let remap = Config::parse("[native]\nK = GAME_MENU_CANCEL\nLCtrl = FRONTEND_CANCEL\n").0;
+        assert!(cancel_held(&remap, &[WHEEL_DOWN, key("K")]));
+        assert!(!cancel_held(&remap, &[key("LCtrl")]));
+        assert!(!cancel_held(&remap, &[]));
+    }
+
+    #[test]
+    fn short_menu_wheel_cancels_if_the_picker_closes_before_release() {
+        let cfg = Config::parse("[foot : -]\nWheelUp = weapon:prev\n[menu : -]\nWheelUp = short:key:I\n").0;
+        let foot = cfg.chain("foot", false);
+        for open in [true, false] {
+            let mut tap = crate::tap_hold::TapHold::default();
+            tap.step(100, 300, 100, true, &[WHEEL_UP], |_| false, |c| wheel_targets(&cfg, &foot, c, true));
+            let out = tap.step(160, 300, 100, true, &[], |_| true, |c| wheel_targets(&cfg, &foot, c, open));
+            assert_eq!(out.fired.len(), usize::from(open));
+        }
     }
 
     #[test]
