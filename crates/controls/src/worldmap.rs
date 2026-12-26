@@ -274,6 +274,7 @@ fn cursor() -> Option<Vec4> {
 /// Drops what is queued (the map closed).
 pub fn clear() {
     reset_cursor();
+    PICK_EASE.store(0, Ordering::Relaxed);
     DRAG_ON.store(0, Ordering::Release);
     PAN_X.store(0, Ordering::Relaxed);
     PAN_Y.store(0, Ordering::Relaxed);
@@ -548,6 +549,8 @@ mod tests {
         super::clear();
         super::move_cursor(0.0005, 0.0);
         assert!(on().is_some(), "a reopened map starts afresh");
+        assert!(super::place_picked(11, 0x1501), "a previous session cannot consume a new pick");
+        assert!(on().is_none());
         super::clear();
     }
 
