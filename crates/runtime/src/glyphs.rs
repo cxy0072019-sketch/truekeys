@@ -581,6 +581,9 @@ fn keycap_for(st: &mut State, action: &str, token: &str) -> Option<u32> {
     if st.state == "foot" && action == "ATTACK" {
         truekeys_controls::runtime::note_grate_prompt(action);
     }
+    if st.state == "foot" && !token.contains(',') {
+        truekeys_controls::runtime::note_door_hint(action);
+    }
     if icons::fishing_reel_hint(token) {
         log_once("fishing reel hint", format_args!("keycaps: fishing reel {token} -> scroll icon {SCROLL_ICON}"));
         return Some(SCROLL_ICON);

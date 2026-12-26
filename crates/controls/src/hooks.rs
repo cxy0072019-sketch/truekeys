@@ -413,6 +413,7 @@ pub mod learn {
     /// `log_reads`: the frame each action's current value was last read in (by anything).
     pub static READ: [AtomicU32; ACTIONS] = [ZERO; ACTIONS];
     pub static READ_TRACKING: AtomicU32 = AtomicU32::new(0);
+    pub const DOOR_READS: u32 = 8192;
     pub const LOG_READS: u32 = 1;
     pub const FISHING_READS: u32 = 2;
     pub const PRESSURE_READS: u32 = 4;
@@ -448,6 +449,10 @@ pub mod learn {
     #[inline]
     pub fn read(state: usize, tracking: u32) {
         if let Some(id) = id_of(state) {
+            if tracking & DOOR_READS != 0 && crate::door::watches(id) {
+                READ[id].store(frame(), Ordering::Relaxed);
+                return;
+            }
             let binoculars = tracking & BINOCULAR_READS != 0 && crate::scope::watches_action(id);
             let grate = tracking & GRATE_READS != 0 && crate::grate::watches(id);
             let tab = tracking & PAUSE_READS != 0 && crate::pause_scroll::watches_action(id);

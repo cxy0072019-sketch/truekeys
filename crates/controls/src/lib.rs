@@ -57,6 +57,7 @@ mod confine;
 mod device;
 mod interaction;
 mod prompt_widgets;
+mod door;
 mod native_host;
 mod phone_call;
 #[cfg(not(test))]
@@ -461,6 +462,7 @@ mod game {
         grate: crate::grate::Grate,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
+        door: crate::door::Door,
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
         /// held for the game when they went down.
         talk_shut: Vec<u16>,
@@ -2646,10 +2648,11 @@ mod game {
             k.scope_zoom = Default::default();
         }
         k.scope_zooming = zooming;
-        if watch_interactions {
+        let door_widget = if watch_interactions {
             let pressed = held.iter().any(|c| !k.down.get(c).copied().unwrap_or(false));
-            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release());
-        }
+            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release())
+                .and_then(|visible| k.door.widget_hint(visible))
+        } else { None };
         for &code in &held {
             if phone_here && phone_mouse(code) {
                 continue;
@@ -2848,6 +2851,38 @@ mod game {
         if let_go != k.pressure_let_go {
             k.pressure_let_go = let_go;
             k.log.line(if let_go { "PRESSURE trigger buttons let go for the game" } else { "PRESSURE trigger buttons pressed for the game again" });
+        }
+        // Break In uses one native action. The input group also presses
+        // ATTACK and the punch actions, which can cancel a stationary kick.
+        let door_eligible = focus.is_some() && world && state == "foot" && !in_vehicle
+            && !pad_mode && !aim && !phone_here && !on_map && !minigame && !k.picker_open
+            && !shop_tabs && !shop_accept && !pool_shot && !pool_ball && !pool_cue
+            && !k.pressure_held && !k.fishing_active && !wheel_held && !wheel_open;
+        let ready_before = k.door.ready();
+        // Prefer a live widget over another simultaneous icon request.
+        // Consume the resolver hint even when the widget is still visible.
+        let hint = door_widget.or(runtime::take_door_hint());
+        let watch = k.door.observe(door_eligible, hint, hooks::learn::read_within);
+        if !ready_before && k.door.ready() {
+            k.log.line("DOOR break-in hint confirmed by isolated MELEE_ATTACK_HOLD_ON");
+        }
+        hooks::learn::set_tracking(hooks::learn::DOOR_READS, watch);
+        let mut door_press = None;
+        if k.door.ready() {
+            for &key in &held {
+                if k.down.get(&key).copied().unwrap_or(false) || layer_binds(key) {
+                    continue;
+                }
+                let src = crate::door::source(&k.cfg, &chain, key, &k.interaction_presses);
+                if let Some(pair) = src {
+                    door_press = Some(pair);
+                    k.log.line(&alloc::format!("DOOR {} -> MELEE_ATTACK_HOLD_ON", config::key_name(key)));
+                    break;
+                }
+            }
+        }
+        if k.door.route(now, door_press, &held, &mut virt) {
+            values.entry(crate::door::HOLD).or_insert(1.0);
         }
         virt.sort_unstable();
         virt.dedup();
@@ -3987,6 +4022,7 @@ mod game {
                 kb_dev: 0xFF,
                 grate: Default::default(),
                 virt_down: Vec::new(),
+                door: Default::default(),
                 talk_shut: Vec::new(),
                 picker_open: false,
                 picker_scan_at: 0,
@@ -4170,6 +4206,27 @@ mod game {
             (CUT_HINT.load(Ordering::Relaxed), HORIZONTAL_HINT.load(Ordering::Relaxed))
         }
 
+        // Only the keycap renderer reports an actual on-screen prompt.
+        // 0: no update, 1: break in, 2: ordinary interact (door open).
+        static DOOR_HINT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        pub fn note_door_hint(action: &str) {
+            match action {
+                "MELEE_ATTACK_HOLD_ON" => DOOR_HINT.store(1, Ordering::Relaxed),
+                "ID_2A5" => DOOR_HINT.store(2, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+        pub(super) fn take_door_hint() -> Option<bool> {
+            if DOOR_HINT.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+            match DOOR_HINT.swap(0, Ordering::Relaxed) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            }
+        }
+
         static SHOP_HINTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
         pub(super) static INTERACTIONS: crate::interaction::Hints = crate::interaction::Hints::new();
@@ -4178,20 +4235,25 @@ mod game {
             host::lock::Lock::new(crate::prompt_widgets::Widgets::new());
 
         pub fn remember_interaction_widget(widget: usize, vtable: usize, token: &str) {
-            if INTERACTIONS.watches(token) {
+            if INTERACTIONS.watches(token) || crate::door::hint_token(token) {
                 WIDGETS.lock().remember(widget, vtable);
             }
         }
 
-        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) {
+        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) -> Option<bool> {
             static LAST_REFRESH: AtomicU64 = AtomicU64::new(0);
             if !force && now.saturating_sub(LAST_REFRESH.load(Ordering::Relaxed)) < 50 {
-                return;
+                return None;
             }
             // Copy the addresses under the lock. Never block the UI while reading them.
             let widgets = *WIDGETS.lock();
             LAST_REFRESH.store(now, Ordering::Relaxed);
-            widgets.visit(host::os::read_memory, |token| INTERACTIONS.observe(token, now));
+            let mut door = false;
+            widgets.visit(host::os::read_memory, |token| {
+                door |= crate::door::hint_token(token);
+                INTERACTIONS.observe(token, now);
+            });
+            Some(door)
         }
 
         pub fn watch_interactions() -> bool {
