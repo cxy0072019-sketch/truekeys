@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::files::{atomic_write, read_text};
+use super::files::{atomic_write, read_checked};
 use super::game::{self, Verdict};
 use super::backups;
 use crate::editor::swap;
@@ -89,7 +89,16 @@ fn plural(n: usize) -> &'static str {
 pub fn apply(req: &Request) -> Outcome {
     let mut out = Outcome { label: req.label.clone(), ..Default::default() };
     let ini = req.folder.join(crate::core::INI);
-    let current = read_text(&ini);
+    // A failed read must never bypass backup or cause the preset to supply the
+    // host or live [native] bindings. Only a closed game can start a fresh file.
+    let current = match read_checked(&ini) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !req.running => None,
+        Err(e) => {
+            out.error = Some(format!("couldn't read truekeys.ini first ({e}); nothing was written"));
+            return out;
+        }
+    };
     // The host belongs to this installation. Do this before planning so both
     // the live file and any deferred [native] changes keep the same host.
     let mut target = req.text.as_str();
@@ -194,6 +203,57 @@ mod tests {
         assert!(apply(&req).error.is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn preset_never_overwrites_an_unreadable_current_ini() {
+        let (d, mut req) = setup("too-large");
+        let path = req.folder.join("truekeys.ini");
+        req.text = NEW.into();
+        req.preset = true;
+        let original = format!("[options]\nvodka = on\n{OLD}# {}", "x".repeat(4 << 20));
+        std::fs::write(&path, &original).unwrap();
+        let out = apply(&req);
+        let intact = std::fs::read_to_string(&path).unwrap() == original;
+        assert!(intact && out.error.is_some() && !out.changed && out.staged.is_none(), "intact={intact}, {out:?}");
+        assert!(backups::list(&req.backups_dir).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn missing_live_ini_cannot_be_used_to_plan_a_native_swap() {
+        let (d, mut req) = setup("missing");
+        let path = req.folder.join("truekeys.ini");
+        req.text = NEW.into();
+        req.preset = true;
+        req.running = true;
+        let out = apply(&req);
+        assert!(out.error.is_some() && !path.exists() && out.staged.is_none());
+        req.running = false;
+        assert!(apply(&req).error.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), NEW);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn preset_keeps_host_across_two_switches_and_reopening() {
+        let (d, mut req) = setup("two-presets");
+        let path = req.folder.join("truekeys.ini");
+        let (_, default) = crate::ui::builtin_preset("builtin:default").unwrap();
+        for host in [true, false] {
+            let original = crate::vodka::set_ini(OLD, host);
+            std::fs::write(&path, &original).unwrap();
+            req.preset = true;
+            for text in [&default[..], NEW] {
+                req.text = crate::vodka::set_ini(text, !host);
+                let out = apply(&req);
+                assert!(out.error.is_none() && out.changed && out.staged.is_none());
+                let saved = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(saved, crate::vodka::set_ini(text, host));
+            }
+            assert!(backups::list(&req.backups_dir).iter().any(|b| std::fs::read_to_string(&b.path).unwrap() == original));
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
