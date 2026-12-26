@@ -68,6 +68,33 @@ mod vodka;
 #[cfg(not(test))]
 static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Drop a previous page's wheel keys and release them for one frame.
+/// Keep only a fresh sample taken on the frame that changed pages.
+fn discard_old_wheel(
+    fresh: i32,
+    held: &mut alloc::vec::Vec<u16>,
+    queue: &mut i32,
+    until: &mut [u64; 2],
+    next: &mut u64,
+) {
+    held.retain(|&key| !matches!(key, config::WHEEL_UP | config::WHEEL_DOWN));
+    *queue = fresh.clamp(-2, 2);
+    *until = [0; 2];
+    *next = 0;
+}
+
+#[test]
+fn changing_page_preserves_only_the_new_wheel_sample() {
+    for (fresh, expected) in [(0, 0), (-1, -1), (1, 1), (-5, -2), (3, 2)] {
+        let other = config::key_code("I").unwrap();
+        let mut held = alloc::vec![config::WHEEL_UP, other, config::WHEEL_DOWN];
+        let (mut queue, mut until, mut next) = (1, [1120, 1080], 1250);
+        discard_old_wheel(fresh, &mut held, &mut queue, &mut until, &mut next);
+        assert_eq!(held, [other]);
+        assert_eq!((queue, until, next), (expected, [0, 0], 0));
+    }
+}
+
 /// The navigation key a numpad key doubles as with NumLock off (Num6 = Right, Num0 = Insert, ...).
 /// Some hosts put an arrow / navigation press in the game's keyboard table as this numpad key too.
 pub(crate) fn numpad_twin(numpad: u16) -> Option<u16> {
@@ -1868,6 +1895,7 @@ mod game {
         let wheel_sample = WHEEL.swap(0, Ordering::Relaxed);
         let wheel_delta = (wheel_sample >> 32) as i32;
         let wheel = wheel_sample as i32;
+        let wheel_pending = k.wheel_queue != 0 || now < k.wheel_next;
         if wheel != 0 {
             if k.wheel_queue.signum() != wheel.signum() {
                 k.wheel_queue = 0;
@@ -2318,12 +2346,13 @@ mod game {
             // In this shop context Q reaches the old Tab binding.
             held.retain(|&code| code != 0x09);
         }
-        let picker_ready = world && state == "foot" && shop_ready && !shop_accept
-            && !held.contains(&0xA2); // Left Ctrl cancels by default.
+        let picker_was = k.picker_open;
+        let picker_ready = world && state == "foot" && shop_ready && !shop_accept && !pad_mode
+            && !crate::picker::cancel_held(&k.cfg, &held);
         if !picker_ready {
             k.picker_open = false;
             k.picker_scan_at = 0;
-        } else if now >= k.picker_scan_at {
+        } else if now >= k.picker_scan_at || wheel != 0 {
             k.picker_open = picker_is_active(base);
             k.picker_scan_at = now + 80;
         }
@@ -2468,13 +2497,14 @@ mod game {
         // The radio menu's episode list has a section of its own (radiomenu.rs).
         let radio = layers.iter().any(|n| n == "radio");
         hooks::learn::set_tracking(hooks::learn::RADIO_READS, radio);
+        let left_list = picker_was && !k.picker_open;
         // Scroll notches still waiting when the menu closes were for the menu: they don't switch
         // weapons after it.
-        if core::mem::replace(&mut k.radio_was, radio) && !radio {
-            held.retain(|&code| !matches!(code, config::WHEEL_UP | config::WHEEL_DOWN));
-            k.wheel_queue = 0;
-            k.wheel_until = [0; 2];
-            k.wheel_next = 0;
+        if (core::mem::replace(&mut k.radio_was, radio) && !radio) || left_list {
+            crate::discard_old_wheel(0, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
+        } else if wheel_pending && !picker_was && k.picker_open {
+            // A pending weapon step must not move a newly opened picker.
+            crate::discard_old_wheel(wheel, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
         }
         let episodes = radio && k.cfg.has_section("radio_episodes") && crate::radiomenu::episodes_open(hooks::learn::read_recently);
         if episodes {
@@ -2615,7 +2645,8 @@ mod game {
                     }
                 }
             }
-            let Some(targets) = k.interaction_presses.lookup(&k.cfg, &chain, code) else { continue };
+            let Some(targets) = crate::picker::route(&k.cfg, code, k.picker_open,
+                k.interaction_presses.lookup(&k.cfg, &chain, code)) else { continue };
             if pressed {
                 new_presses.push((code, targets.to_vec()));
                 if targets.iter().any(|t| t.toggle) {
@@ -2682,7 +2713,8 @@ mod game {
             focus.is_some(),
             &tap_hold_held,
             |c| k.down.get(&c).copied().unwrap_or(false),
-            |c| k.interaction_presses.lookup(&k.cfg, &chain, c),
+            |c| crate::picker::route(&k.cfg, c, k.picker_open,
+                k.interaction_presses.lookup(&k.cfg, &chain, c)),
         );
         for t in &tap_hold_step.held {
             match &t.what {
