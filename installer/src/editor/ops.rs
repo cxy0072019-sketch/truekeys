@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::doc::{format_bind, Doc};
 use super::keys::{canon_key, key_eq, key_label};
-use super::labels::{class_of_word, control_by_id, prettify};
+use super::labels::{control_by_id, native_class, prettify};
 use super::model::{action_of, alias_target, key_option_in, primary, state, state_view, Control, Model, Row, RowKind, RowSrc, Src, State, KEY_OPTIONS};
 
 /// The edited document and notes for the person.
@@ -99,9 +99,14 @@ pub fn add_action(doc: &Doc, state_id: &str, key: &str, action: &str, to: AddTo)
                 }
             }
             // Off any other key first (one key per action in [native]).
-            for n in m.native.iter().rev().filter(|n| !key_eq(&n.key, &k) && !n.generated) {
-                if n.words.iter().any(|w| action_of(w).as_deref() == Some(up.as_str())) {
-                    let keep: Vec<String> = n.words.iter().filter(|w| action_of(w).as_deref() != Some(up.as_str())).cloned().collect();
+            // Generated rows count too. An older profile may use ID_<hex>
+            // for an action now offered by name. Keep axis halves separate.
+            let matches = |word: &String| action_of(word).is_some_and(|name| {
+                name == up || (name.starts_with("ID_") && super::actions::find(&name).is_some_and(|a| a.named && a.name == up))
+            });
+            for n in m.native.iter().rev().filter(|n| !key_eq(&n.key, &k)) {
+                if n.words.iter().any(matches) {
+                    let keep: Vec<String> = n.words.iter().filter(|w| !matches(w)).cloned().collect();
                     if keep.is_empty() {
                         d.remove_lines(&[n.idx]);
                     } else {
@@ -114,10 +119,11 @@ pub fn add_action(doc: &Doc, state_id: &str, key: &str, action: &str, to: AddTo)
                 retire_rear_view_shortcut(&mut d, rear_view_key(&m), &k)?;
             }
             let m = Model::build(&d);
+            if m.native.iter().any(|n| key_eq(&n.key, &k) && n.words.iter().any(matches)) {
+                notes.push(tr_format!("{} already has it", key_label(&k)));
+                return Ok((d, notes));
+            }
             if let Some(n) = m.native.iter().rev().find(|n| key_eq(&n.key, &k) && !n.generated) {
-                if n.words.iter().any(|w| action_of(w).as_deref() == Some(up.as_str())) {
-                    return Ok((doc.clone(), vec![tr_format!("{} already has it", key_label(&k))]));
-                }
                 let value = format!("{} {word}", n.words.join(" "));
                 d.edit_bind(n.idx, None, Some(&value))?;
             } else {
@@ -414,9 +420,21 @@ fn fallback_binds(m: &Model, state: &State, key: &str) -> bool {
     })
 }
 
+/// A radio opener must still reach F15 after its own layer comes to the front.
+fn radio_destination(m: &Model, words: &[String], to: &str) -> Result<(), String> {
+    let Some((_, alias)) = super::model::radio_menu_pair(m, words) else { return Ok(()) };
+    if let Some(b) = m.section("radio").and_then(|s| s.binds.iter().rev().find(|b| b.key == to)) {
+        if !b.words.iter().any(|w| w.eq_ignore_ascii_case(&words[alias])) {
+            return Err(tr("The radio menu uses that key. Choose another key to open it.").into());
+        }
+    }
+    Ok(())
+}
+
 fn move_section_bind(doc: &Doc, state: &State, control: &Control, from: &str, to: &str) -> OpResult {
     let m = Model::build(doc);
     let own = state.edit_section(&m);
+    radio_destination(&m, &control.words, to)?;
     let sec = m.section(own).ok_or_else(|| tr_format!("this file has no [{own}] section", own = own))?;
     let mut notes = Vec::new();
     if control.section.as_deref() == Some(own) {
@@ -662,6 +680,7 @@ fn append_words(doc: &Doc, st: &'static State, key: &str, add: &[String]) -> OpR
     if m.section(own).is_none() {
         return Err(tr_format!("this file has no [{own}] section", own = own));
     }
+    radio_destination(&m, add, key)?;
     let mut words = st.effective_bind(&m, key).map(|b| b.words.clone()).unwrap_or_default();
     let mut notes = Vec::new();
     for w in add {
@@ -756,6 +775,177 @@ fn inherited_move_copy(d: &Doc, m: &Model, dm: &Model, state: &State, key: &str,
         && d.lines[copy.idx].raw == format_bind(&copy.key, &want.words.join(" "))).then_some(copy.idx)
 }
 
+/// Removing one row of the on-foot interaction group edits its shared
+/// native line. The visible key still has exactly the same timed aliases.
+/// Restore only a missing group member and its unambiguous on-foot move.
+fn reset_interactions(d: &mut Doc, m: &Model, dm: &Model, state: &State, key: &str) -> Result<bool, String> {
+    if state.id != "foot" { return Ok(false); }
+    let Some(bind) = dm.section("foot").and_then(|s| s.binds.iter().rev().find(|b| b.key == key)) else { return Ok(false) };
+    let Some(group) = control_by_id("interact") else { return Ok(false) };
+    let Some(want) = dm.native.iter().find(|n| !n.generated && n.words == group.words
+        && super::keys::is_internal_key(&n.key)
+        && bind.words.iter().any(|w| alias_target(w).as_ref() == Some(&n.key))) else { return Ok(false) };
+    let uses = |w: &String| alias_target(w).as_ref() == Some(&want.key);
+    if !m.section("foot").and_then(|s| s.binds.iter().rev().find(|b| b.key == key))
+        .is_some_and(|b| b.words.iter().any(uses)) { return Ok(false); }
+    let conflict = || tr("This interaction has a custom binding. Remove the separate action before resetting this key.").to_owned();
+    let Some(cur) = m.native.iter().find(|n| !n.generated && n.key == want.key) else { return Err(conflict()) };
+    let missing: BTreeSet<_> = want.words.iter().filter(|w| !cur.words.contains(w)).map(String::as_str).collect();
+    if missing.is_empty() { return Ok(false); }
+    let missing_word = |word: &String| {
+        action_of(word).and_then(|a| super::actions::find(&a)).filter(|a| missing.contains(a.name.as_str()))
+    };
+    if cur.words.iter().ne(want.words.iter().filter(|w| !missing.contains(w.as_str())))
+        || m.native.iter().flat_map(|n| &n.words).any(|w| missing_word(w).is_some())
+    {
+        return Err(conflict());
+    }
+    let mut copies = BTreeMap::new();
+    for section in &m.sections {
+        for b in &section.binds {
+            let words = m.expand_words(&b.words);
+            if words.iter().any(uses) && !dm.section(&section.name).is_some_and(|s| {
+                s.binds.iter().any(|old| old.key == b.key && old.words.iter().any(uses))
+            }) {
+                return Err(conflict());
+            }
+            for action in words.iter().filter_map(missing_word) {
+                if section.name != "foot" || b.key == key || d.lines[b.idx].raw != format_bind(&b.key, &action.name)
+                    || fallback_binds(m, state, &b.key) || state.effective_bind(dm, &b.key).is_some()
+                    || copies.insert(action.index, b.idx).is_some()
+                {
+                    return Err(conflict());
+                }
+            }
+        }
+    }
+    d.edit_bind(cur.idx, None, Some(&want.words.join(" ")))?;
+    d.remove_lines(&copies.into_values().collect::<Vec<_>>());
+    Ok(true)
+}
+
+/// An inherited opener can have a local mask and copy. A mixed or annotated
+/// binding may be a personal shortcut. Only reset an unambiguous move.
+fn check_radio_reset(d: &Doc, m: &Model, dm: &Model, state: &State, key: &str) -> Result<(), String> {
+    let Some(want) = state.effective_bind(dm, key).filter(|b| super::model::radio_menu_pair(m, &b.words).is_some()) else { return Ok(()) };
+    if state.effective_bind(m, key).is_some_and(|b| b.words == want.words) { return Ok(()); }
+    let own = state.edit_section(m);
+    let local = |model: &Model| model.section(own).and_then(|s| s.binds.iter().rev().find(|b| b.key == key)).map(|b| b.idx);
+    let inherited = local(dm).is_none();
+    let copy = if inherited {
+        let Some(mask) = local(m) else {
+            return Err(tr("This radio binding is shared. Move the radio menu in this layout to keep the other layouts unchanged.").into());
+        };
+        let order = state.section_order(m);
+        let parent = order.iter().skip(1).find_map(|n| m.section(n)?.binds.iter().rev().find(|b| b.key == key));
+        if parent.is_none_or(|b| b.words != want.words) { return Ok(()); }
+        inherited_move_copy(d, m, dm, state, key, mask)
+    } else { None };
+    let mut seen = false;
+    for b in m.section(own).into_iter().flat_map(|s| &s.binds) {
+        if b.key == key || super::model::radio_menu_pair(m, &b.words).is_none()
+            || state.effective_bind(dm, &b.key).is_some_and(|v| v.words == b.words) { continue; }
+        let exact = if inherited { copy == Some(b.idx) } else {
+            b.words == want.words && !fallback_binds(m, state, &b.key)
+                && state.effective_bind(dm, &b.key).is_none()
+                && d.lines[b.idx].raw == format_bind(&b.key, &want.words.join(" "))
+        };
+        if seen || !exact {
+            return Err(tr("Another key opens the radio menu. Move the menu back or remove that row before resetting this key.").into());
+        }
+        seen = true;
+    }
+    Ok(())
+}
+
+/// A shoulder or sight row moved onto an occupied key leaves an empty
+/// override and an appended alias. Only undo that exact pair of edits.
+fn reset_aim_copy(d: &mut Doc, default: &Doc, m: &Model, dm: &Model, state: &State, key: &str) -> Result<bool, String> {
+    use super::doc::rebuild_bind;
+    if state.id != "aim" { return Ok(false); }
+    let (Some(sec), Some(stock)) = (m.section("aim"), dm.section("aim")) else { return Ok(false) };
+    let Some(source) = stock.binds.iter().rev().find(|b| b.key == key) else { return Ok(false) };
+    let [word] = source.words.as_slice() else { return Ok(false) };
+    let Some(helper) = alias_target(word).filter(|k| super::keys::is_internal_key(k)) else { return Ok(false) };
+    let native = |model: &Model| model.native.iter().filter(|n| n.key == helper).flat_map(|n| n.words.clone()).collect::<Vec<_>>();
+    let actions = native(dm);
+    if !matches!(actions.as_slice(), [a] if matches!(a.as_str(), "SWITCH_SHOULDER" | "ACCURATE_AIM")) { return Ok(false); }
+    let current: Vec<_> = sec.binds.iter().filter(|b| b.key == key).collect();
+    if matches!(current.as_slice(), [b] if b.words == source.words) { return Ok(false); }
+
+    let conflict = || tr("Another key has a custom aiming binding. Move it back or remove that row before resetting this key.").to_owned();
+    let from = default.bind_at(source.idx).ok_or_else(conflict)?;
+    let uses = |model: &Model, words: &[String]| model.expand_words(words).into_iter()
+        .filter(|w| alias_target(w).as_ref() == Some(&helper)).collect::<Vec<_>>();
+    let mut copy = None;
+    for b in sec.binds.iter().filter(|b| b.key != key) {
+        let aliases = uses(m, &b.words);
+        if aliases.is_empty() { continue; }
+        let old = stock.binds.iter().rev().find(|old| old.key == b.key);
+        // The wheel's tap to the sight key is already in the default.
+        if old.is_some_and(|old| uses(dm, &old.words) == aliases) { continue; }
+        if copy.is_some() || sec.binds.iter().filter(|other| other.key == b.key).count() != 1 || native(m) != actions {
+            return Err(conflict());
+        }
+        copy = Some((b, old));
+    }
+    let Some((b, old)) = copy else { return Ok(false) };
+    let raw = &d.lines[b.idx].raw;
+    // Plain copies and whole-key renames are handled by the usual reset.
+    if b.words == source.words && (*raw == format_bind(&b.key, word) || *raw == rebuild_bind(from, Some(&b.key), None)) {
+        return Ok(false);
+    }
+    if !matches!(current.as_slice(), [s] if d.lines[s.idx].raw == rebuild_bind(from, None, Some(""))) {
+        return Err(conflict());
+    }
+    let dest = state.effective_bind(dm, &b.key).ok_or_else(conflict)?;
+    let expected = dest.words.iter().chain([word]).map(String::as_str).collect::<Vec<_>>().join(" ");
+    if let Some(local) = old {
+        let to = default.bind_at(local.idx).ok_or_else(conflict)?;
+        if *raw != rebuild_bind(to, None, Some(&expected)) { return Err(conflict()); }
+        d.set_line(b.idx, default.lines[local.idx].raw.clone());
+    } else {
+        // An inherited line was copied locally. Removing it is safe only
+        // when the same words will still come from the parent.
+        if *raw != format_bind(&b.key, &expected) { return Err(conflict()); }
+        d.remove_lines(&[b.idx]);
+        if state.effective_bind(&Model::build(d), &b.key).is_none_or(|p| p.words != dest.words) {
+            return Err(conflict());
+        }
+    }
+    Ok(true)
+}
+
+/// A row move can split the pickup tap off an interaction key. A reset
+/// restores the whole line, so the usual whole-line match misses this copy.
+fn split_pickup_copy(d: &Doc, m: &Model, dm: &Model, state: &State, key: &str) -> Result<Option<usize>, String> {
+    let own = state.edit_section(m);
+    if state.id != "foot" { return Ok(None); }
+    let Some(want) = dm.section(own).and_then(|s| s.binds.iter().rev().find(|b| b.key == key)) else { return Ok(None) };
+    let Some(slot) = dm.native.iter().find(|n| !n.generated && n.words == ["PICKUP"]
+        && super::keys::is_internal_key(&n.key)) else { return Ok(None) };
+    let uses = |w: &String| alias_target(w).as_ref() == Some(&slot.key);
+    let Some(word) = want.words.iter().find(|w| uses(w) && w.starts_with("short")) else { return Ok(None) };
+    let now = state.effective_bind(m, key);
+    if now.is_some_and(|b| b.words == want.words) { return Ok(None); }
+    let split = now.is_some_and(|b| b.words.iter().eq(want.words.iter().filter(|w| !uses(w))));
+    let moved = if split { word.clone() } else { want.words.join(" ") };
+
+    let mut copy = None;
+    for other in m.keys_seen.iter().filter(|k| k.as_str() != key) {
+        let Some(b) = state.effective_bind(m, other) else { continue };
+        if !m.expand_words(&b.words).iter().any(uses) { continue; }
+        if copy.is_some() || d.lines[b.idx].raw != format_bind(other, &moved)
+            || fallback_binds(m, state, other) || state.effective_bind(dm, other).is_some()
+            || !m.native.iter().filter(|n| n.key == slot.key).flat_map(|n| &n.words).eq(&slot.words)
+        {
+            return Err(tr("Another key has a custom pickup binding. Move it back or remove that row before resetting this key.").into());
+        }
+        copy = Some(b.idx);
+    }
+    Ok(copy)
+}
+
 /// Puts one key back to what the default does with it in this state.
 pub fn reset_key(doc: &Doc, default: &Doc, state_id: &str, key: &str) -> OpResult {
     let state = st(state_id)?;
@@ -764,6 +954,14 @@ pub fn reset_key(doc: &Doc, default: &Doc, state_id: &str, key: &str) -> OpResul
     let mut d = doc.clone();
     let mut m = Model::build(&d);
     let old_extra = menu_extra_key(&m).map(str::to_owned);
+    check_radio_reset(&d, &m, &dm, state, &k)?;
+    if reset_aim_copy(&mut d, default, &m, &dm, state, &k)? {
+        m = Model::build(&d);
+    }
+    if let Some(idx) = split_pickup_copy(&d, &m, &dm, state, &k)? {
+        d.remove_lines(&[idx]);
+        m = Model::build(&d);
+    }
     let default_pairs = paired_helpers(&dm, state, &k);
     let current_pairs = paired_helpers(&m, state, &k);
     // A local binding or mask belongs to this page. Resetting it must not
@@ -775,6 +973,9 @@ pub fn reset_key(doc: &Doc, default: &Doc, state_id: &str, key: &str) -> OpResul
     } else {
         state.section_order(&m)
     };
+    if reset_interactions(&mut d, &m, &dm, state, &k)? {
+        m = Model::build(&d);
+    }
     let sig = |ws: &[String]| ws.join(" ");
     // sections: this key's lines go back to the default's
     for name in &order {
@@ -820,7 +1021,7 @@ pub fn reset_key(doc: &Doc, default: &Doc, state_id: &str, key: &str) -> OpResul
     let class_ok = |w: &str, ctx: &'static str| {
         let action = norm(w).unwrap_or_default();
         default_pairs.contains_key(&action) || current_pairs.contains_key(&action)
-            || state.classes.contains(&class_of_word(&action).unwrap_or(ctx))
+            || state.classes.contains(&native_class(&action, ctx))
     };
     let def_native: Vec<_> = dm.native.iter().filter(|n| n.key == k).collect();
     let want: Vec<String> = def_native.iter().flat_map(|n| n.words.iter().filter(|w| class_ok(w, n.ctx)).cloned()).collect();
@@ -1321,6 +1522,109 @@ mod tests {
     }
 
     #[test]
+    fn resetting_an_aim_row_restores_the_occupied_key_and_preserves_wheel_taps() {
+        let stock = def();
+        for (from, action, to) in [
+            ("X", "SWITCH_SHOULDER", "V"), ("V", "ACCURATE_AIM", "X"),
+            ("X", "SWITCH_SHOULDER", "WheelUp"), ("V", "ACCURATE_AIM", "WheelUp"),
+            ("X", "SWITCH_SHOULDER", "W"), ("V", "ACCURATE_AIM", "A"),
+        ] {
+            let row = rows_of(&stock, "aim", from).into_iter().find(|r| r.kind == RowKind::Action(action.into())).unwrap();
+            let moved = move_row(&stock, "aim", from, &row, to).unwrap().0;
+            let saved = Doc::parse(&moved.text());
+            assert!(route(&saved, "aim", from).is_empty());
+            assert_eq!(route(&saved, "aim", to).len(), route(&stock, "aim", to).len() + 1);
+            let reset = reset_key(&saved, &stock, "aim", from).unwrap().0;
+            for k in ["X", "V", "WheelUp", to] {
+                assert_eq!(route(&reset, "aim", k), route(&stock, "aim", k), "{from} -> {to}");
+                assert!(!key_changed(&reset, &stock, "aim", k));
+            }
+            assert_eq!(route(&reset, "foot", "X"), route(&stock, "foot", "X"));
+            assert_eq!(route(&reset, "car", "V"), route(&stock, "car", "V"));
+            if to == "W" {
+                let custom = set_bind(&saved, "foot", to, "JUMP").unwrap().0;
+                assert!(reset_key(&custom, &stock, "aim", from).is_err());
+            }
+            assert!(crate::editor::swap::same_native(&reset.text(), &stock.text()));
+        }
+    }
+
+    #[test]
+    fn resetting_an_aim_row_rejects_ambiguous_copies() {
+        let stock = Doc::parse("[native]\nF24 = SWITCH_SHOULDER\nF20 = ACCURATE_AIM\n[foot]\nJ = JUMP\n[aim : -]\nJ = key:F24   # shoulder\nK = key:F20   # sight\n");
+        let row = rows_of(&stock, "aim", "J").into_iter().find(|r| r.kind == RowKind::Action("SWITCH_SHOULDER".into())).unwrap();
+        let moved = move_row(&stock, "aim", "J", &row, "K").unwrap().0;
+        let original = "K = key:F20 key:F24   # sight";
+        assert!(moved.text().contains(original));
+        for change in ["K = key:F20 key:F24 # personal", "K = key:F20 JUMP key:F24", "K = key:F24 key:F20",
+                       "K = key:F20 hold:key:F24", "K = key:F20 key:F24   # sight\nL = key:F24",
+                       "K = key:F20 key:F24   # sight\nK = COVER", "K = key:F20 @MINE\n[groups]\n@MINE = key:F24",
+                       "K = key:F24  # mine"] {
+            let custom = Doc::parse(&moved.text().replace(original, change));
+            assert!(reset_key(&custom, &stock, "aim", "J").is_err(), "{change}");
+        }
+        for custom in [
+            moved.text().replace("J = # shoulder", "J = # mine"),
+            moved.text().replace("F24 = SWITCH_SHOULDER", "F24 = SWITCH_SHOULDER COVER"),
+        ] {
+            assert!(reset_key(&Doc::parse(&custom), &stock, "aim", "J").is_err(), "{custom}");
+        }
+        let saved = set_bind(&moved, "foot", "K", "key:F24").unwrap().0;
+        let reset = reset_key(&saved, &stock, "aim", "J").unwrap().0;
+        assert!(reset.text().contains("K = key:F20   # sight"));
+        assert_eq!(route(&reset, "foot", "K"), ["key:F24"]);
+    }
+
+    #[test]
+    fn resetting_split_pickup_removes_just_the_moved_tap() {
+        let stock = def();
+        for key in ["U", "Mouse4"] {
+            let row = rows_of(&stock, "foot", "E").into_iter().find(|r| r.kind == RowKind::Action("PICKUP".into())).unwrap();
+            let moved = move_row(&stock, "foot", "E", &row, key).unwrap().0;
+            assert_eq!(route(&moved, "foot", key), ["short(0-80):key:F21"]);
+            assert_eq!(route(&moved, "foot", "E"), ["short(115-195):key:F22", "hold:key:F22"]);
+            let other = set_bind(&moved, "car", key, "key:F21").unwrap().0;
+            let reset = reset_key(&Doc::parse(&other.text()), &stock, "foot", "E").unwrap().0;
+            assert!(route(&reset, "foot", key).is_empty());
+            assert_eq!(route(&reset, "foot", "E"), route(&stock, "foot", "E"));
+            assert_eq!(route(&reset, "car", key), ["key:F21"]);
+            assert_eq!(route(&reset, "car", "E"), route(&stock, "car", "E"));
+            assert!(crate::editor::swap::same_native(&other.text(), &reset.text()));
+            assert!(!key_changed(&reset, &stock, "foot", "E"));
+        }
+    }
+
+    #[test]
+    fn resetting_split_pickup_never_drops_an_ambiguous_shortcut() {
+        let stock = Doc::parse("[native]\nF24 = PICKUP\nF20 = CONTEXT\n[foot]\nJ = short:key:F24 hold:key:F20\n");
+        let row = rows_of(&stock, "foot", "J").into_iter().find(|r| r.kind == RowKind::Action("PICKUP".into())).unwrap();
+        let moved = move_row(&stock, "foot", "J", &row, "K").unwrap().0;
+        for raw in ["K = short:key:F24 # mine", "K = JUMP short:key:F24", "K = hold:key:F24",
+                    "K = JUMP\nK = short:key:F24", "K = short:key:F24\n[common]\nK = COVER",
+                    "K = short:key:F24\nL = key:F24", "K = @MINE\n[groups]\n@MINE = key:F24"] {
+            let custom = Doc::parse(&moved.text().replace("K = short:key:F24", raw));
+            assert!(reset_key(&custom, &stock, "foot", "J").is_err(), "{raw}");
+        }
+        for text in [
+            moved.text().replace("J = hold:key:F20", "J = tap:key:F20"),
+            moved.text().replace("K = short:key:F24", "[common]\nK = short:key:F24\n[foot]"),
+            moved.text().replace("K = short:key:F24", "K = short:key:F24\nK = short:key:F24"),
+        ] {
+            let custom = Doc::parse(&text);
+            assert!(reset_key(&custom, &stock, "foot", "J").is_err(), "{text}");
+        }
+        let full = Doc::parse("[native]\nF24 = PICKUP\nF20 = CONTEXT\n[foot]\nJ =\nK = short:key:F24 hold:key:F20\n");
+        let edited = Doc::parse(&full.text().replace("K = short:key:F24 hold:key:F20", "K = short:key:F24 hold:key:F20 # mine"));
+        assert!(reset_key(&edited, &stock, "foot", "J").is_err());
+        let whole = reset_key(&full, &stock, "foot", "J").unwrap().0;
+        assert!(route(&whole, "foot", "K").is_empty());
+        assert_eq!(route(&whole, "foot", "J"), route(&stock, "foot", "J"));
+        let reset = reset_key(&moved, &stock, "foot", "J").unwrap().0;
+        assert!(route(&reset, "foot", "K").is_empty());
+        assert_eq!(route(&reset, "foot", "J"), ["short:key:F24", "hold:key:F20"]);
+    }
+
+    #[test]
     fn removing_or_moving_timed_alias_rows_preserves_other_inputs() {
         let d = Doc::parse("[native]\nF14 = SPECIAL_ABILITY\n[common]\n[foot]\nQ = tap:key:F14 hold:key:F14\n[car]\nF = key:F14\n");
         let row = rows_of(&d,"foot","Q").into_iter().find(|r| matches!(&r.src, RowSrc::Hidden { key } if key=="F14")).unwrap();
@@ -1424,6 +1728,53 @@ mod tests {
     }
 
     #[test]
+    fn moving_an_interaction_marks_the_source_and_reset_recovers_the_native_row() {
+        let original = def();
+        for (action, dst) in [("INTERACT_LOCKON_Y", "F"), ("TALK", "K"), ("LOOT", "U")] {
+            let row = rows_of(&original, "foot", "E").into_iter().find(|r| r.kind == RowKind::Action(action.into())).unwrap();
+            let moved = move_row(&original, "foot", "E", &row, dst).unwrap().0;
+            let saved = Doc::parse(&moved.text());
+            assert!(native_line(&saved, "F22", action).is_none());
+            assert_eq!(route(&saved, "foot", dst), [action]);
+            assert!(key_changed(&saved, &original, "foot", "E"));
+            assert!(!key_changed(&saved, &original, "menu", "E"));
+            for original_first in [true, false] {
+                let start = if original_first { saved.clone() } else { reset_key(&saved, &original, "foot", dst).unwrap().0 };
+                let reset = reset_key(&start, &original, "foot", "E").unwrap().0;
+                assert!(route(&reset, "foot", dst).is_empty());
+                assert_eq!(native_line(&reset, "F22", action), native_line(&original, "F22", action));
+                assert!(crate::editor::swap::same_native(&original.text(), &reset.text()));
+                assert_eq!(route(&reset, "car", "E"), route(&original, "car", "E"));
+                assert_eq!(route(&reset, "menu", "E"), route(&original, "menu", "E"));
+                assert!(!key_changed(&reset, &original, "foot", "E"));
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_interactions_keeps_custom_routes_and_other_states() {
+        let stock = def();
+        let row = rows_of(&stock, "foot", "E").into_iter().find(|r| r.kind == RowKind::Action("TALK".into())).unwrap();
+        let moved = move_row(&stock, "foot", "E", &row, "K").unwrap().0;
+        for raw in ["K = TALK  # mine", "K = COVER TALK", "K = tap:TALK",
+                    "K = TALK\n[car]\nK = ID_005A", "K = TALK\n[native]\nH = INPUT_ID_05A",
+                    "K = TALK\n[common]\nK = key:F13", "K = TALK\nL = TALK",
+                    "K = TALK\n[car]\nL = key:F22", "K = TALK\nK = JUMP"] {
+            let custom = Doc::parse(&moved.text().replace("K = TALK", raw));
+            assert!(reset_key(&custom, &stock, "foot", "E").is_err(), "{raw}");
+        }
+        let changed = set_bind(&moved, "car", "K", "key:F13").unwrap().0;
+        let changed = set_bind(&changed, "vehicle", "E", "key:F22").unwrap().0;
+        let changed = set_bind(&changed, "vehicle", "O", "layer:talk").unwrap().0;
+        let reset = reset_key(&changed, &stock, "foot", "E").unwrap().0;
+        assert_eq!(route(&reset, "car", "K"), ["key:F13"]);
+        assert_eq!(route(&reset, "car", "E"), ["key:F22"]);
+        assert_eq!(route(&reset, "car", "O"), ["layer:talk"]);
+        assert_eq!(native_line(&reset, "F22", "TALK"), native_line(&stock, "F22", "TALK"));
+        assert_eq!(native_line(&reset, "F22", "LOOT2"), native_line(&stock, "F22", "LOOT2"));
+    }
+
+    #[test]
     fn truekeys_own_keys_are_rows_that_move() {
         use super::super::model::{key_rows, RowSrc};
         let d = def();
@@ -1452,6 +1803,110 @@ mod tests {
         assert_eq!(Model::build(&d5).option("pressure_key"), Some("RAlt"));
         let (d6, _) = reset_key(&d2, &d, "foot", "Mouse2").unwrap();
         assert_eq!(Model::build(&d6).option("aim_key"), Some("Mouse2"));
+    }
+
+    #[test]
+    fn radio_menu_moves_as_one_row() {
+        let original = def();
+        for (page, from, words, when) in [
+            ("foot", "Left", ["key:F15", "layer:radio"], "hold"),
+            ("car", "Q", ["toggle:key:F15", "toggle:layer:radio"], "toggle"),
+        ] {
+            let rows = rows_of(&original, page, from);
+            let row = rows.iter().find(|r| matches!(&r.src, RowSrc::Line { words: ws, .. } if ws.iter().any(|w| w == words[0]))).unwrap();
+            let moved = move_row(&original, page, from, row, "K").unwrap().0;
+            let saved = Doc::parse(&moved.text());
+            assert_eq!(route(&saved, page, "K"), words);
+            assert!(route(&saved, page, from).is_empty());
+            assert_eq!(row.kind, RowKind::Note("Radio menu".into()));
+            assert_eq!(row.when, when);
+            assert!(crate::editor::swap::same_native(&original.text(), &saved.text()));
+            assert_eq!(route(&saved, "boat", "Q"), ["toggle:key:F15", "toggle:layer:radio"]);
+            let cleared = remove_row(&original, page, from, row).unwrap().0;
+            assert!(route(&cleared, page, from).is_empty());
+        }
+    }
+
+    #[test]
+    fn radio_menu_keeps_other_words_on_both_keys() {
+        for (alias, layer) in [
+            ("key:f15", "layer:Radio"),
+            ("hold:key:F15", "layer:radio"),
+            ("toggle:key:F15", "toggle:layer:RADIO"),
+        ] {
+            let doc = Doc::parse(&format!("[foot]\nJ = {layer} JUMP {alias}\nK = COVER\n"));
+            let row = rows_of(&doc, "foot", "J").into_iter()
+                .find(|r| matches!(&r.src, RowSrc::Line { words, .. } if words.iter().any(|w| w == layer))).unwrap();
+            let moved = move_row(&doc, "foot", "J", &row, "K").unwrap().0;
+            assert_eq!(route(&moved, "foot", "K"), ["COVER", layer, alias]);
+            assert_eq!(route(&moved, "foot", "J"), ["JUMP"]);
+            let removed = remove_row(&doc, "foot", "J", &row).unwrap().0;
+            assert_eq!(route(&removed, "foot", "J"), ["JUMP"]);
+        }
+        for line in ["key:F15 layer:talk", "key:F15 toggle:layer:radio", "tap(0-650):key:F15 layer:radio", "key:F16 layer:radio"] {
+            let doc = Doc::parse(&format!("[foot]\nJ = {line}\n"));
+            assert_eq!(rows_of(&doc, "foot", "J").len(), 2, "{line}");
+        }
+        let own = Doc::parse("[native]\nF15 = COVER\n[foot]\nJ = key:F15 layer:radio\n");
+        assert!(rows_of(&own, "foot", "J").iter().any(|r| r.kind == RowKind::Action("COVER".into())));
+    }
+
+    #[test]
+    fn radio_menu_reset_keeps_local_and_shared_layouts_separate() {
+        let stock = def();
+        let row = rows_of(&stock, "car", "Q").into_iter().find(|r| r.kind == RowKind::Note("Radio menu".into())).unwrap();
+        let moved = move_row(&stock, "car", "Q", &row, "K").unwrap().0;
+        assert_eq!(route(&moved, "boat", "Q"), route(&stock, "boat", "Q"));
+        assert!(route(&moved, "boat", "K").is_empty());
+        let reset = reset_key(&Doc::parse(&moved.text()), &stock, "car", "Q").unwrap().0;
+        assert_eq!(route(&reset, "car", "Q"), route(&stock, "car", "Q"));
+        assert!(route(&reset, "car", "K").is_empty());
+        assert_eq!(route(&reset, "boat", "Q"), route(&stock, "boat", "Q"));
+        let custom = set_bind(&moved, "vehicle", "Q", "VEH_HORN").unwrap().0;
+        let reset = reset_key(&custom, &stock, "car", "Q").unwrap().0;
+        assert_eq!(route(&reset, "car", "Q"), ["VEH_HORN"]);
+        assert_eq!(route(&reset, "boat", "Q"), ["VEH_HORN"]);
+        assert_eq!(route(&reset, "car", "K"), route(&stock, "car", "Q"));
+        assert!(reset_key(&reset, &stock, "car", "Q").is_err());
+    }
+
+    #[test]
+    fn radio_menu_reset_asks_before_changing_ambiguous_user_bindings() {
+        for (page, from) in [("foot", "Left"), ("car", "Q")] {
+            let stock = def();
+            let doc = set_bind(&stock, page, "K", "JUMP").unwrap().0;
+            let row = rows_of(&doc, page, from).into_iter().find(|r| r.kind == RowKind::Note("Radio menu".into())).unwrap();
+            let moved = move_row(&doc, page, from, &row, "K").unwrap().0;
+            assert!(reset_key(&moved, &stock, page, from).is_err());
+            let back = rows_of(&moved, page, "K").into_iter().find(|r| r.kind == row.kind).unwrap();
+            let returned = move_row(&moved, page, "K", &back, from).unwrap().0;
+            let reset = reset_key(&returned, &stock, page, from).unwrap().0;
+            assert_eq!(route(&reset, page, "K"), ["JUMP"]);
+            assert_eq!(route(&reset, page, from), route(&stock, page, from));
+        }
+        let default = Doc::parse("[foot]\nLeft = key:F15 layer:radio\nK = JUMP\n");
+        for line in ["K = key:F15 layer:radio", "Y = key:F15 layer:radio # personal",
+                     "Y = key:F15 layer:radio\nZ = key:F15 layer:radio", "J = layer:Radio key:f15"] {
+            let current = Doc::parse(&format!("[foot]\n{line}\n"));
+            assert!(reset_key(&current, &default, "foot", "Left").is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn radio_menu_opener_cannot_be_hidden_by_its_own_layer() {
+        let doc = def();
+        for (page, from) in [("foot", "Left"), ("car", "Q")] {
+            let row = rows_of(&doc, page, from).into_iter().find(|r| r.kind == RowKind::Note("Radio menu".into())).unwrap();
+            for key in ["R", "Mouse1", "Mouse2", "WheelUp", "WheelDown"] {
+                assert!(move_row(&doc, page, from, &row, key).is_err(), "{page} {key}");
+                assert!(swap_keys(&doc, page, from, key).is_err(), "{page} {key}");
+                assert!(swap_keys(&doc, page, key, from).is_err(), "{page} {key}");
+            }
+            let custom = set_bind(&doc, "radio", "K", "JUMP").unwrap().0;
+            assert!(move_row(&custom, page, from, &row, "K").is_err());
+            let free = remove_bind(&doc, "radio", "R").unwrap().0;
+            assert!(move_row(&free, page, from, &row, "R").is_ok());
+        }
     }
 
     #[test]
@@ -1516,6 +1971,64 @@ mod tests {
         let steer = control(&d, "car", "A", "Steer left");
         let (d5, _) = clear_control(&d, "car", &steer, "A").unwrap();
         assert!(Model::build(&d5).section("car").unwrap().binds.iter().any(|b| b.key == "A" && b.words.is_empty()));
+    }
+
+    #[test]
+    fn vehicle_aim_swap_and_reset_keep_the_on_foot_aim_key() {
+        let stock = def();
+        let moved = swap_keys(&stock, "motorbike", "Mouse2", "X").unwrap().0;
+        let moved = Doc::parse(&moved.text());
+        assert!(native_line(&moved, "X", "VEH_AIM").is_some());
+        assert!(native_line(&moved, "Mouse2", "VEH_DUCK").is_some());
+        assert!(native_line(&moved, "Mouse2", "AIM").is_some());
+        assert_eq!(Model::build(&moved).option("aim_key"), Some("Mouse2"));
+        for k in ["X", "V"] {
+            assert_eq!(route(&moved, "aim", k), route(&stock, "aim", k));
+        }
+        for keys in [["Mouse2", "X"], ["X", "Mouse2"]] {
+            let mut reset = moved.clone();
+            for k in keys {
+                reset = reset_key(&reset, &stock, "motorbike", k).unwrap().0;
+            }
+            assert!(crate::editor::swap::same_native(&reset.text(), &stock.text()));
+        }
+    }
+
+    #[test]
+    fn moving_or_clearing_aim_only_touches_the_actions_on_that_page() {
+        let d = Doc::parse("[options]\naim_key = RShift\n[native]\n# In vehicles\nRShift = AIM INTERACT_LOCKON MELEE_STRAFE VEH_AIM VEH_CAR_AIM VEH_PASSENGER_AIM VEH_BOAT_AIM VEH_PLANE_AIM\n");
+        for (page, on_foot) in [
+            ("aim", true),
+            ("car", false),
+            ("boat", false),
+            ("plane", false),
+        ] {
+            let moved = swap_keys(&d, page, "RShift", "K").unwrap().0;
+            let cleared = clear_key(&d, page, "RShift").unwrap().0;
+            assert_eq!(Model::build(&moved).option("aim_key"), Some(if on_foot { "K" } else { "RShift" }));
+            for (word, visible) in [
+                ("AIM", on_foot), ("INTERACT_LOCKON", on_foot), ("MELEE_STRAFE", on_foot),
+                ("VEH_AIM", !on_foot), ("VEH_CAR_AIM", !on_foot), ("VEH_PASSENGER_AIM", !on_foot),
+                ("VEH_BOAT_AIM", !on_foot), ("VEH_PLANE_AIM", !on_foot),
+            ] {
+                assert_eq!(native_line(&moved, "K", word).is_some(), visible, "{page} {word}");
+                assert_eq!(native_line(&moved, "RShift", word).is_some(), !visible, "{page} {word}");
+                assert_eq!(native_line(&cleared, "RShift", word).is_some(), !visible, "{page} {word}");
+            }
+        }
+    }
+
+    #[test]
+    fn aim_added_to_a_vehicle_line_still_belongs_to_the_foot_page() {
+        let stock = def();
+        let moved = add_action(&stock, "foot", "H", "AIM", AddTo::Native).unwrap().0;
+        let moved = Doc::parse(&moved.text());
+        let shows_aim = |page| rows_of(&moved, page, "H").iter().any(|r| r.kind == RowKind::Action("AIM".into()));
+        assert!(shows_aim("foot"));
+        assert!(!shows_aim("car"));
+        let reset = reset_key(&moved, &stock, "car", "H").unwrap().0;
+        assert!(native_line(&reset, "H", "AIM").is_some());
+        assert!(native_line(&reset, "H", "VEH_HEADLIGHT_NEXT").is_some());
     }
 
     #[test]
@@ -1609,6 +2122,40 @@ mod add_action_tests {
         let (d3, notes) = add_action(&d2, "foot", "J", "COVER", AddTo::Section).unwrap();
         assert_eq!(d3.text(), d2.text());
         assert!(notes[0].contains("already"));
+    }
+
+    #[test]
+    fn native_picker_moves_generated_radio_actions_only_once() {
+        let mut doc = def();
+        for action in ["ON_FOOT_NEXT_RADIO", "ON_FOOT_RADIO_ON_OFF"] {
+            let keys = |d: &Doc| Model::build(d).native.iter().filter(|n| {
+                n.words.iter().any(|w| action_of(w).as_deref() == Some(action))
+            }).map(|n| n.key.clone()).collect::<Vec<_>>();
+            let moved = add_action(&doc, "foot", "K", action, AddTo::Native).unwrap().0;
+            assert_eq!(keys(&moved), ["K"]);
+            assert_eq!(add_action(&doc, "foot", "Left", action, AddTo::Native).unwrap().0.text(), doc.text());
+            assert_eq!(add_action(&moved, "foot", "K", action, AddTo::Native).unwrap().0.text(), moved.text());
+            doc = moved;
+        }
+        assert!(doc.text().contains("Left = key:F15 layer:radio"));
+        assert!(doc.text().contains("Left = WEAPON_SPECIAL_THREE WEAPON_HOMING_NEW_TARGET SCOPED_DETONATE"));
+        assert!(crate::editor::swap::plan_swap(Some(crate::editor::default_ini()), &doc.text(), true).staged.is_some());
+    }
+
+    #[test]
+    fn native_picker_matches_an_old_id_without_clearing_axis_halves() {
+        let input = "[native]\nK = COVER\n# >>> generated\nLeft = INPUT_ID_0354 JUMP\nRight = MOVE_LR+ MOVE_LR-\n# <<< generated\n";
+        let moved = add_action(&Doc::parse(input), "foot", "K", "ON_FOOT_NEXT_RADIO", AddTo::Native).unwrap().0;
+        assert_eq!(moved.text(), input.replace("INPUT_ID_0354 ", "").replace("COVER", "COVER ON_FOOT_NEXT_RADIO"));
+        let axis = add_action(&moved, "foot", "K", "MOVE_LR", AddTo::Native).unwrap().0;
+        assert!(axis.text().contains("Right = MOVE_LR+ MOVE_LR-"));
+    }
+
+    #[test]
+    fn native_picker_clears_an_old_generated_copy_when_the_target_already_has_it() {
+        let doc = Doc::parse("[native]\nK = ON_FOOT_NEXT_RADIO\n# >>> generated\nLeft = INPUT_ON_FOOT_NEXT_RADIO JUMP\n# <<< generated\n");
+        let moved = add_action(&doc, "foot", "K", "ON_FOOT_NEXT_RADIO", AddTo::Native).unwrap().0;
+        assert_eq!(moved.text(), doc.text().replace("INPUT_ON_FOOT_NEXT_RADIO ", ""));
     }
 
     #[test]

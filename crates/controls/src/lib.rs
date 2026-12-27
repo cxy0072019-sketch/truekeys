@@ -731,7 +731,7 @@ mod game {
         /// Last camera request: (heading read, pitch read, heading asked, pitch asked).
         cam_pending: Option<(f32, f32, f32, f32)>,
         /// Per-second mouse report: counts, asked and done (radians), since `stats_at`.
-        stats: [f32; 6],
+        stats: camera::MotionStats,
         stats_at: u64,
         wheel_ptr: (f32, f32),
         wheel_was_open: bool,
@@ -1281,10 +1281,10 @@ mod game {
                         // The camera has used the last request: what did it do?
                         // SAFETY: as above.
                         let (h, p) = unsafe { camera::relative(base) };
-                        k.stats[2] += ah;
-                        k.stats[3] += ap;
-                        k.stats[4] += camera::diff(h0, h);
-                        k.stats[5] += p - p0;
+                        k.stats.values[2] += ah;
+                        k.stats.values[3] += ap;
+                        k.stats.values[4] += camera::diff(h0, h);
+                        k.stats.values[5] += p - p0;
                     }
                 }
                 if dx == 0 && dy == 0 {
@@ -1307,8 +1307,7 @@ mod game {
                 k.cam_target = unsafe { camera::turn(base, h, p, dh, dp) };
                 k.cam_frame = Some(frame);
                 k.cam_pending = Some((h0, p0, ah0 + dh, ap0 + dp));
-                k.stats[0] += dx as f32;
-                k.stats[1] += dy as f32;
+                k.stats.record(m.camera, dx, dy);
             }
             CameraMode::Look => {
                 // Stick-like: counts per tick to a deflection (full at ~40 counts a frame).
@@ -1321,8 +1320,7 @@ mod game {
                         }
                     }
                 }
-                k.stats[0] += dx as f32;
-                k.stats[1] += dy as f32;
+                k.stats.record(m.camera, dx, dy);
             }
             _ => {}
         }
@@ -1694,14 +1692,24 @@ mod game {
                     );
                     k.log.line(&l);
                 }
-                if !want.is_empty() {
+                if !want.is_empty() || !want_axis.is_empty() {
                     let get_id: unsafe extern "system" fn(usize) -> u8 = core::mem::transmute(base_now + GET_DEVICE_ID);
                     let dev = get_id(base_now + KEYBOARD_DEVICE);
-                    if dev < 32 && !mapper_has_device(base_now + MAPPER, dev) {
-                        let attach: unsafe extern "system" fn(u8) = core::mem::transmute(base_now + ATTACH_DEVICE);
-                        attach(dev);
-                        let again = k.kb_dev < 32;
-                        k.kb_dev = dev;
+                    let again = k.kb_dev < 32;
+                    if crate::device::attach_keyboard(
+                        &mut k.kb_dev,
+                        dev,
+                        || mapper_has_device(base_now + MAPPER, dev),
+                        || {
+                            let attach: unsafe extern "system" fn(u8) = core::mem::transmute(base_now + ATTACH_DEVICE);
+                            attach(dev);
+                        },
+                        || {
+                            // No matching key-up belongs to a different device.
+                            k.virt_down.clear();
+                            k.grate.transition(false);
+                        },
+                    ) {
                         if !k.kb_filtered && host::native::on() {
                             let l = match crate::native_host::filter_keys(base_now + KEYBOARD_DEVICE, base_now + MAPPER, base_now + 0x041C_94D0) {
                                 Ok(()) => String::from("KEYBIND the host's mouse keys (F13-F19) are kept from the game"),
@@ -1717,9 +1725,10 @@ mod game {
                             alloc::format!("KEYBIND keyboard device id {dev} attached to the player's mapper")
                         };
                         k.log.line(&l);
-                    } else if dev >= 32 && !k.kb_unregistered_logged {
+                    } else if k.kb_dev >= 32 && !k.kb_unregistered_logged {
                         k.kb_unregistered_logged = true;
-                        let l = alloc::format!("KEYBIND keyboard device id {dev}: not registered yet, not attached (tried again each frame)");
+                        let why = if dev >= 32 { "not registered yet" } else { "not in the mapper after attach" };
+                        let l = alloc::format!("KEYBIND keyboard device id {dev}: {why}, not attached (will retry)");
                         k.log.line(&l);
                     }
                 }
@@ -3920,7 +3929,8 @@ mod game {
                     k.log.line(&l);
                 }
             }
-            let s = k.stats;
+            let stats = core::mem::take(&mut k.stats);
+            let s = stats.values;
             // SAFETY: as for play_state.
             let frame_now = unsafe { camera::frame(base) };
             let frames = frame_now.wrapping_sub(k.frames_at);
@@ -3932,13 +3942,12 @@ mod game {
                 let deg = 180.0 / core::f32::consts::PI;
                 let l = alloc::format!(
                     "MOUSE 1s ({}): counts {:+.0},{:+.0} | asked heading {:+.1}° pitch {:+.1}° | camera moved {:+.1}° / {:+.1}° | raw events {}",
-                    k.cfg.mouse.camera.name(),
+                    stats.label(),
                     s[0], s[1], s[2] * deg, s[3] * deg, s[4] * deg, s[5] * deg,
                     camera::raw_events()
                 );
                 k.log.line(&l);
             }
-            k.stats = [0.0; 6];
             k.stats_at = now;
         }
 
@@ -4799,7 +4808,7 @@ mod game {
                 names: BTreeMap::new(),
                 cam_ok: false,
                 cam_pending: None,
-                stats: [0.0; 6],
+                stats: camera::MotionStats::default(),
                 stats_at: 0,
                 wheel_ptr: (0.0, 0.0),
                 wheel_was_open: false,

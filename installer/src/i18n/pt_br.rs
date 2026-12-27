@@ -396,6 +396,11 @@ pub(super) fn text(en: &str) -> &str {
         "Puts truekeys in your app menu and its icon in the taskbar: a .desktop file and icon in ~/.local/share." => "Adiciona o truekeys ao menu de aplicativos e o ícone à barra de tarefas. O arquivo .desktop e o ícone ficam em ~/.local/share.",
         "Quick throw" => "Arremesso rápido",
         "Radio episodes" => "Episódios de rádio",
+        "This radio binding is shared. Move the radio menu in this layout to keep the other layouts unchanged." => "Este atalho de rádio é compartilhado. Mova o menu do rádio neste layout para preservar os outros.",
+        "Another key has a custom aiming binding. Move it back or remove that row before resetting this key." => "Outra tecla tem um atalho de mira personalizado. Mova a ação de volta ou remova essa linha antes de redefinir esta tecla.",
+        "Another key has a custom pickup binding. Move it back or remove that row before resetting this key." => "Outra tecla tem um atalho personalizado para pegar itens. Mova-o de volta ou remova essa linha antes de redefinir esta tecla.",
+        "Another key opens the radio menu. Move the menu back or remove that row before resetting this key." => "Outra tecla abre o menu do rádio. Mova o menu de volta ou remova essa linha antes de redefinir esta tecla.",
+        "The radio menu uses that key. Choose another key to open it." => "O menu do rádio já usa essa tecla. Escolha outra para abri-lo.",
         "Radio menu" => "Menu do rádio",
         "Radio menu: the game's D-pad left mappings that have no action name" => "Menu do rádio com funções do direcional esquerdo que não têm nome de ação",
         "Radio rail" => "Barra do rádio",
@@ -532,6 +537,7 @@ pub(super) fn text(en: &str) -> &str {
         "There's no truekeys.ini in the game folder yet. Install truekeys (Install tab), or start the game once: truekeys writes the default file." => "A pasta do jogo ainda não contém truekeys.ini. Instale o truekeys pela aba Instalar ou inicie o jogo uma vez para criar o arquivo padrão.",
         "This computer" => "Este computador",
         "This isn't a truekeys.ini: it has no key bindings." => "Este arquivo não contém atribuições de tecla válidas para truekeys.ini.",
+        "This interaction has a custom binding. Remove the separate action before resetting this key." => "Esta interação tem um atalho personalizado. Remova a ação separada antes de redefinir esta tecla.",
         "This key does nothing here. Add an action to give it one." => "Esta tecla não tem função aqui. Adicione uma ação.",
         "This state's line is empty on purpose, so the parent sections don't answer for this key." => "Esta linha foi deixada vazia de propósito para que a tecla não herde ações de outras seções.",
         "This state, live" => "Neste estado, ao vivo",
@@ -862,7 +868,7 @@ macro_rules! pt_format {
     ("{name} (edited)") => { "{name} (editado)" };
     ("{n} is written as an inline table") => { "{n} usa o formato de tabela em linha" };
     ("{n} issue{}") => { "{n} problema{}" };
-    ("All changes from \"{}\" will apply when the game closes to avoid a movement key conflict.") => { "Para evitar conflitos nas teclas de movimento, todas as alterações de \"{}\" serão aplicadas ao fechar o jogo." };
+    ("All changes from \"{}\" will apply together when the game closes to avoid a key conflict.") => { "Para evitar conflitos de teclas, todas as alterações de \"{}\" serão aplicadas ao fechar o jogo." };
     ("{n} native key change{} from \"{}\" will be written when the game closes (changing them mid-game can crash it).") => { "Ao fechar o jogo, o truekeys aplicará {n} mudança{} de tecla nativa de \"{}\". Alterá-las durante o jogo pode causar travamentos." };
     ("{n} {unit}{} ago") => { "há {n} {unit}{}" };
     ("{n}: already in place.") => { "{n} já está em uso." };
