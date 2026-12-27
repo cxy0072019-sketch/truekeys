@@ -41,6 +41,7 @@ mod weapons;
 #[cfg(not(test))]
 mod srclookup;
 mod worldmap;
+mod pause_scroll;
 mod fishing;
 #[cfg_attr(test, allow(dead_code))]
 mod pool;
@@ -54,6 +55,9 @@ mod radiomenu;
 mod cable;
 mod confine;
 mod device;
+mod interaction;
+mod prompt_widgets;
+mod door;
 mod native_host;
 mod phone_call;
 #[cfg(not(test))]
@@ -66,6 +70,33 @@ mod vodka;
 /// The native mouse look's call sites are redirected (camera.rs).
 #[cfg(not(test))]
 static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Drop a previous page's wheel keys and release them for one frame.
+/// Keep only a fresh sample taken on the frame that changed pages.
+fn discard_old_wheel(
+    fresh: i32,
+    held: &mut alloc::vec::Vec<u16>,
+    queue: &mut i32,
+    until: &mut [u64; 2],
+    next: &mut u64,
+) {
+    held.retain(|&key| !matches!(key, config::WHEEL_UP | config::WHEEL_DOWN));
+    *queue = fresh.clamp(-2, 2);
+    *until = [0; 2];
+    *next = 0;
+}
+
+#[test]
+fn changing_page_preserves_only_the_new_wheel_sample() {
+    for (fresh, expected) in [(0, 0), (-1, -1), (1, 1), (-5, -2), (3, 2)] {
+        let other = config::key_code("I").unwrap();
+        let mut held = alloc::vec![config::WHEEL_UP, other, config::WHEEL_DOWN];
+        let (mut queue, mut until, mut next) = (1, [1120, 1080], 1250);
+        discard_old_wheel(fresh, &mut held, &mut queue, &mut until, &mut next);
+        assert_eq!(held, [other]);
+        assert_eq!((queue, until, next), (expected, [0, 0], 0));
+    }
+}
 
 /// The navigation key a numpad key doubles as with NumLock off (Num6 = Right, Num0 = Insert, ...).
 /// Some hosts put an arrow / navigation press in the game's keyboard table as this numpad key too.
@@ -432,6 +463,7 @@ mod game {
         grate: crate::grate::Grate,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
+        door: crate::door::Door,
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
         /// held for the game when they went down.
         talk_shut: Vec<u16>,
@@ -454,6 +486,7 @@ mod game {
         /// The world map (worldmap.rs): open last tick, when the last pan step was, the left
         /// button held on it, how far the mouse moved since (counts), whether that is a drag.
         map_open: bool,
+        pause_tab: bool,
         map_pan_run: Option<(i32, i32, u64)>,
         map_step_ms: u64,
         map_button: bool,
@@ -560,6 +593,7 @@ mod game {
         hand_raw: Option<Option<(u64, u64)>>,
         hand_dumped: Vec<(u64, u64)>,
         melee: bool,
+        interaction_presses: crate::interaction::Presses,
         pool_shot: bool,
         pool_cue: bool,
         pool_stick: crate::pool::Cue,
@@ -916,6 +950,8 @@ mod game {
             self.keys = cfg.keys();
             self.grate.available = crate::grate::available(&cfg, &self.keys);
             self.tap_hold.clear();
+            self.interaction_presses.reload(&cfg);
+            runtime::INTERACTIONS.configure(&cfg, &self.hashes);
             self.map_pan_keys = cfg.map_pan_keys();
             self.shop_prev_key = cfg.shop_prev_tab_key();
             self.atm_amount_keys = cfg.atm_amount_keys();
@@ -1865,6 +1901,7 @@ mod game {
         let wheel_sample = WHEEL.swap(0, Ordering::Relaxed);
         let wheel_delta = (wheel_sample >> 32) as i32;
         let wheel = wheel_sample as i32;
+        let wheel_pending = k.wheel_queue != 0 || now < k.wheel_next;
         if wheel != 0 {
             if k.wheel_queue.signum() != wheel.signum() {
                 k.wheel_queue = 0;
@@ -1980,6 +2017,11 @@ mod game {
         // SAFETY: the supported image is mapped at `base`; plain reads of the game's player data.
         let (own_pad, in_vehicle, driver, kind) = unsafe { play_state(base) };
         let state = state_name(&k.cfg, own_pad, in_vehicle, driver, kind);
+        let watch_interactions = state == "foot" && !pad_mode && focus.is_some();
+        runtime::WATCH_INTERACTIONS.store(watch_interactions, Ordering::Relaxed);
+        if !watch_interactions {
+            runtime::INTERACTIONS.clear();
+        }
         // The trigger pressure note, once per load into the world.
         // SAFETY: as above.
         let world = unsafe { !((base + LOCAL_PLAYER) as *const *const u8).read().is_null() };
@@ -2020,6 +2062,7 @@ mod game {
                 }
             }
         }
+        let menu_changed = (state == "menu") != (k.state == "menu");
         if state != k.state || (in_vehicle && kind != k.kind) {
             let l = alloc::format!("STATE {state}{}", if in_vehicle { alloc::format!(" (kind {kind})") } else { String::new() });
             k.log.line(&l);
@@ -2033,7 +2076,18 @@ mod game {
         }
         // The world map (worldmap.rs): movement keys pan it, the wheel zooms it, a left-button drag pans
         // it; a left click without a drag does what [menu] says (accept: a waypoint).
-        let on_map = state == "menu" && k.installed_map && crate::worldmap::open(now, 300);
+        // The map camera may still be running behind the character page.
+        let watch_tabs = state == "menu" && focus.is_some() && !pad_mode;
+        hooks::learn::set_tracking(hooks::learn::PAUSE_READS, watch_tabs);
+        let pause_tab = watch_tabs && crate::pause_scroll::active(hooks::learn::read_within);
+        let on_map = state == "menu" && !pause_tab && k.installed_map && crate::worldmap::open(now, 300);
+        // Map zoom consumes raw deltas. Its queued key presses must not scroll
+        // another page or cycle weapons when the player leaves the menu.
+        if wheel_pending && (menu_changed || on_map != k.map_open || pause_tab != k.pause_tab) {
+            let fresh = if focus.is_some() && !pad_mode { wheel } else { 0 };
+            crate::discard_old_wheel(fresh, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
+        }
+        k.pause_tab = pause_tab;
         let mut map_click: Option<u16> = None;
         if on_map && !k.map_open {
             crate::worldmap::reset_cursor();
@@ -2310,12 +2364,13 @@ mod game {
             // In this shop context Q reaches the old Tab binding.
             held.retain(|&code| code != 0x09);
         }
-        let picker_ready = world && state == "foot" && shop_ready && !shop_accept
-            && !held.contains(&0xA2); // Left Ctrl cancels by default.
+        let picker_was = k.picker_open;
+        let picker_ready = world && state == "foot" && shop_ready && !shop_accept && !pad_mode
+            && !crate::picker::cancel_held(&k.cfg, &held);
         if !picker_ready {
             k.picker_open = false;
             k.picker_scan_at = 0;
-        } else if now >= k.picker_scan_at {
+        } else if now >= k.picker_scan_at || wheel != 0 {
             k.picker_open = picker_is_active(base);
             k.picker_scan_at = now + 80;
         }
@@ -2487,13 +2542,14 @@ mod game {
         // The radio menu's episode list has a section of its own (radiomenu.rs).
         let radio = layers.iter().any(|n| n == "radio");
         hooks::learn::set_tracking(hooks::learn::RADIO_READS, radio);
+        let left_list = picker_was && !k.picker_open;
         // Scroll notches still waiting when the menu closes were for the menu: they don't switch
         // weapons after it.
-        if core::mem::replace(&mut k.radio_was, radio) && !radio {
-            held.retain(|&code| !matches!(code, config::WHEEL_UP | config::WHEEL_DOWN));
-            k.wheel_queue = 0;
-            k.wheel_until = [0; 2];
-            k.wheel_next = 0;
+        if (core::mem::replace(&mut k.radio_was, radio) && !radio) || left_list {
+            crate::discard_old_wheel(0, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
+        } else if wheel_pending && !picker_was && k.picker_open {
+            // A pending weapon step must not move a newly opened picker.
+            crate::discard_old_wheel(wheel, &mut held, &mut k.wheel_queue, &mut k.wheel_until, &mut k.wheel_next);
         }
         let episodes = radio && k.cfg.has_section("radio_episodes") && crate::radiomenu::episodes_open(hooks::learn::read_recently);
         if episodes {
@@ -2520,6 +2576,11 @@ mod game {
 
         // Add up what the held keys drive.
         let mut values: BTreeMap<usize, f32> = BTreeMap::new();
+        if pause_tab && !minigame && !phone_here {
+            if let Some(value) = crate::pause_scroll::axis(&k.cfg, &chain, &held) {
+                values.insert(crate::pause_scroll::RIGHT_Y, value);
+            }
+        }
         if rev {
             values.insert(0x0A5, k.throttle); // VEH_ACCELERATE
             values.insert(0x125, k.throttle); // VEH_CAR_ACCELERATE
@@ -2616,12 +2677,27 @@ mod game {
             k.scope_zoom = Default::default();
         }
         k.scope_zooming = zooming;
+        let door_widget = if watch_interactions {
+            let pressed = held.iter().any(|c| !k.down.get(c).copied().unwrap_or(false));
+            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release())
+                .and_then(|visible| k.door.widget_hint(visible))
+        } else { None };
         for &code in &held {
             if phone_here && phone_mouse(code) {
                 continue;
             }
-            let Some(targets) = k.cfg.lookup(&chain, code) else { continue };
             let pressed = !k.down.get(&code).copied().unwrap_or(false);
+            if pressed && watch_interactions {
+                if let Some(label) = k.interaction_presses.press(&k.cfg, &chain, &runtime::INTERACTIONS, code, now) {
+                    if k.interaction_presses.awaiting_release_for(code) {
+                        host::log::line(format_args!("truekeys: {label} prompt, melee only on short release"));
+                    } else {
+                        host::log::line(format_args!("truekeys: {label} prompt, guarding against extra melee until release"));
+                    }
+                }
+            }
+            let Some(targets) = crate::picker::route(&k.cfg, code, k.picker_open,
+                k.interaction_presses.lookup(&k.cfg, &chain, code)) else { continue };
             if pressed {
                 new_presses.push((code, targets.to_vec()));
                 if targets.iter().any(|t| t.toggle) {
@@ -2671,6 +2747,15 @@ mod game {
                 }
             }
         }
+        // The native key has been down from the start, so the game times Drop
+        // itself. Only a quick release may add the configured kick alias.
+        let drop_chain = (watch_interactions && !phone_here && !wheel_key && !minigame)
+            .then_some(chain.as_slice());
+        if let Some(alias) = k.interaction_presses.finish_frame(&k.cfg, drop_chain,
+            &runtime::INTERACTIONS, &held, now) {
+            k.key_taps.push((alias, now, now + k.cfg.tap_ms));
+            host::log::line(format_args!("truekeys: hold prompt, short release, sending melee tap"));
+        }
         let tap_hold_held: Vec<u16> = held.iter().copied().filter(|&c| !(phone_here && phone_mouse(c))).collect();
         let tap_hold_step = k.tap_hold.step(
             now,
@@ -2679,7 +2764,8 @@ mod game {
             focus.is_some(),
             &tap_hold_held,
             |c| k.down.get(&c).copied().unwrap_or(false),
-            |c| k.cfg.lookup(&chain, c),
+            |c| crate::picker::route(&k.cfg, c, k.picker_open,
+                k.interaction_presses.lookup(&k.cfg, &chain, c)),
         );
         for t in &tap_hold_step.held {
             match &t.what {
@@ -2795,6 +2881,38 @@ mod game {
             k.pressure_let_go = let_go;
             k.log.line(if let_go { "PRESSURE trigger buttons let go for the game" } else { "PRESSURE trigger buttons pressed for the game again" });
         }
+        // Break In uses one native action. The input group also presses
+        // ATTACK and the punch actions, which can cancel a stationary kick.
+        let door_eligible = focus.is_some() && world && state == "foot" && !in_vehicle && !viewfinder
+            && !pad_mode && !aim && !phone_here && !on_map && !minigame && !k.picker_open
+            && !shop_tabs && !shop_accept && !pool_shot && !pool_ball && !pool_cue
+            && !k.pressure_held && !k.fishing_active && !wheel_held && !wheel_open;
+        let ready_before = k.door.ready();
+        // Prefer a live widget over another simultaneous icon request.
+        // Consume the resolver hint even when the widget is still visible.
+        let hint = door_widget.or(runtime::take_door_hint());
+        let watch = k.door.observe(door_eligible, hint, hooks::learn::read_within);
+        if !ready_before && k.door.ready() {
+            k.log.line("DOOR break-in hint confirmed by isolated MELEE_ATTACK_HOLD_ON");
+        }
+        hooks::learn::set_tracking(hooks::learn::DOOR_READS, watch);
+        let mut door_press = None;
+        if k.door.ready() {
+            for &key in &held {
+                if k.down.get(&key).copied().unwrap_or(false) || layer_binds(key) {
+                    continue;
+                }
+                let src = crate::door::source(&k.cfg, &chain, key, &k.interaction_presses);
+                if let Some(pair) = src {
+                    door_press = Some(pair);
+                    k.log.line(&alloc::format!("DOOR {} -> MELEE_ATTACK_HOLD_ON", config::key_name(key)));
+                    break;
+                }
+            }
+        }
+        if k.door.route(now, door_press, &held, &mut virt) {
+            values.entry(crate::door::HOLD).or_insert(1.0);
+        }
         virt.sort_unstable();
         virt.dedup();
         if k.kb_dev < 32 {
@@ -2840,9 +2958,9 @@ mod game {
             let (level, key) = (k.throttle, k.cfg.pressure_key.map(config::key_name).unwrap_or_default());
             let mut lines: Vec<String> = Vec::new();
             let both = triggers_held == [true; 2];
-            let picture = |_: f32, _: f32| match split {
-                Some(levels) => crate::meter::spec_split(levels, &key),
-                None => crate::meter::spec(level, &key, both),
+            let picture = |w: f32, h: f32| match split {
+                Some(levels) => crate::meter::spec_split_at(levels, &key, w, h),
+                None => crate::meter::spec_at(level, &key, both, w, h),
             };
             k.meter_ui.update(base, now, k.pressure_held, picture, &mut |l| lines.push(String::from(l)));
             for l in &lines {
@@ -3933,6 +4051,7 @@ mod game {
                 kb_dev: 0xFF,
                 grate: Default::default(),
                 virt_down: Vec::new(),
+                door: Default::default(),
                 talk_shut: Vec::new(),
                 picker_open: false,
                 picker_scan_at: 0,
@@ -3945,6 +4064,7 @@ mod game {
                 toggled: Vec::new(),
                 tap_hold: crate::tap_hold::TapHold::default(),
                 map_open: false,
+                pause_tab: false,
                 map_pan_run: None,
                 map_step_ms: 0,
                 map_button: false,
@@ -3992,6 +4112,7 @@ mod game {
                 hand_raw: None,
                 hand_dumped: Vec::new(),
                 melee: false,
+                interaction_presses: Default::default(),
                 pool_shot: false,
                 pool_cue: false,
                 pool_stick: Default::default(),
@@ -4115,7 +4236,67 @@ mod game {
             (CUT_HINT.load(Ordering::Relaxed), HORIZONTAL_HINT.load(Ordering::Relaxed))
         }
 
+        // Only the keycap renderer reports an actual on-screen prompt.
+        // 0: no update, 1: break in, 2: ordinary interact (door open).
+        static DOOR_HINT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        pub fn note_door_hint(action: &str) {
+            match action {
+                "MELEE_ATTACK_HOLD_ON" => DOOR_HINT.store(1, Ordering::Relaxed),
+                "ID_2A5" => DOOR_HINT.store(2, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+        pub(super) fn take_door_hint() -> Option<bool> {
+            if DOOR_HINT.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+            match DOOR_HINT.swap(0, Ordering::Relaxed) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            }
+        }
+
         static SHOP_HINTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        pub(super) static INTERACTIONS: crate::interaction::Hints = crate::interaction::Hints::new();
+        pub(super) static WATCH_INTERACTIONS: AtomicBool = AtomicBool::new(false);
+        static WIDGETS: host::lock::Lock<crate::prompt_widgets::Widgets> =
+            host::lock::Lock::new(crate::prompt_widgets::Widgets::new());
+
+        pub fn remember_interaction_widget(widget: usize, vtable: usize, token: &str) {
+            if INTERACTIONS.watches(token) || crate::door::hint_token(token) {
+                WIDGETS.lock().remember(widget, vtable);
+            }
+        }
+
+        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) -> Option<bool> {
+            static LAST_REFRESH: AtomicU64 = AtomicU64::new(0);
+            if !force && now.saturating_sub(LAST_REFRESH.load(Ordering::Relaxed)) < 50 {
+                return None;
+            }
+            // Copy the addresses under the lock. Never block the UI while reading them.
+            let widgets = *WIDGETS.lock();
+            LAST_REFRESH.store(now, Ordering::Relaxed);
+            let mut door = false;
+            widgets.visit(host::os::read_memory, |token| {
+                door |= crate::door::hint_token(token);
+                INTERACTIONS.observe(token, now);
+            });
+            Some(door)
+        }
+
+        pub fn watch_interactions() -> bool {
+            WATCH_INTERACTIONS.load(Ordering::Relaxed)
+        }
+
+        pub fn note_interaction_hint(token: &str) {
+            INTERACTIONS.observe(token, sys::now_ms());
+        }
+
+        pub fn note_interaction_icons(token: &str, ring: bool) {
+            INTERACTIONS.observe_icons(token, sys::now_ms(), ring);
+        }
 
         pub(crate) fn set_shop_hints(tabs: bool, accept: bool, throttle: Option<u16>) {
             SHOP_HINTS.store(u32::from(tabs) | (u32::from(accept) << 1) | (u32::from(throttle.unwrap_or(0)) << 2), Ordering::Relaxed);
