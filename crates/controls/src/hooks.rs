@@ -240,6 +240,13 @@ type Row = [u32; 12];
 pub static SHUTTER_STATE: AtomicUsize = AtomicUsize::new(0);
 pub static SHUTTER_FRAME: AtomicU32 = AtomicU32::new(0);
 pub static MUTED_HOLSTER: AtomicUsize = AtomicUsize::new(0);
+pub static MUTED_WHEEL: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn muted_by_flash(state: usize) -> bool {
+    state == MUTED_HOLSTER.load(Ordering::Relaxed) || state == MUTED_WHEEL.load(Ordering::Relaxed)
+}
+
 static IDLE_ROW: Row = [SOURCE, 0, SOURCE, 0, SOURCE, 0, 0, 0, 0, 0, 0, 0];
 /// A row copy plus the history ring it points at.
 #[repr(C)]
@@ -294,7 +301,7 @@ unsafe fn row(count: u32, rows: *const Row, index: u32, state: *const u8, counte
     if index != 0 || original.is_null() || state.is_null() {
         return original;
     }
-    if state as usize == MUTED_HOLSTER.load(Ordering::Relaxed) {
+    if muted_by_flash(state as usize) {
         return &IDLE_ROW;
     }
     minigame_seen(state as usize);
@@ -382,7 +389,7 @@ unsafe fn row(count: u32, rows: *const Row, index: u32, state: *const u8, counte
 // --- Pressed bit ---------------------------------------------------------------------------
 
 unsafe extern "system" fn digital_press(action: *const u8) -> bool {
-    if !action.is_null() && action as usize + 0xD0 == MUTED_HOLSTER.load(Ordering::Relaxed) {
+    if !action.is_null() && muted_by_flash(action as usize + 0xD0) {
         return false;
     }
     let base = BASE.load(Ordering::Relaxed);

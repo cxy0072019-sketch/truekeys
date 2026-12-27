@@ -2399,8 +2399,9 @@ mod game {
         let mut chain = k.cfg.chain(binding_state, aim);
         // The viewfinder closes the phone HUD but still polls the flash binding.
         // The physical key reaches the host directly, independently of the alias.
-        let camera_keys = focus.is_some() && world && own_pad && !in_vehicle && !pad_mode
-            && state == "foot" && !phone_here && !minigame;
+        let keyboard_live = focus.is_some() && world && !pad_mode;
+        let camera_keys = keyboard_live && own_pad && !in_vehicle
+            && binding_state == "foot" && !phone_here && !minigame;
         // SAFETY: as for play_state. The hooks only compare these addresses.
         let state_for = |id| unsafe { hooks::action_state(base, id) }.unwrap_or(0);
         hooks::SHUTTER_STATE.store(if camera_keys { state_for(crate::viewfinder::TAKE) } else { 0 }, Ordering::Relaxed);
@@ -2409,8 +2410,15 @@ mod game {
         );
         hooks::learn::set_tracking(hooks::learn::VIEWFINDER_READS, watch_camera);
         let viewfinder = watch_camera && crate::viewfinder::matches(hooks::learn::read_within);
-        let flash = k.viewfinder.step(camera_keys, viewfinder, &k.cfg, &chain, &held);
+        // Closing Snapmatic can briefly show the phone or a menu. Neither
+        // may turn an existing flash hold into a new shortcut before key-up.
+        let flash = k.viewfinder.step(keyboard_live, viewfinder, &k.cfg, &chain, &held);
+        if let Some(key) = flash.filter(|_| !viewfinder) {
+            held.retain(|&c| c != key);
+        }
         let blocked = if flash.is_some() { state_for(crate::viewfinder::HOLSTER) } else { 0 };
+        let blocked_wheel = if crate::viewfinder::shares_wheel(&k.cfg, flash) { state_for(crate::viewfinder::WHEEL) } else { 0 };
+        hooks::MUTED_WHEEL.store(blocked_wheel, Ordering::Relaxed);
         if hooks::MUTED_HOLSTER.load(Ordering::Relaxed) != blocked {
             hooks::MUTED_HOLSTER.store(blocked, Ordering::Relaxed);
             k.log.line(if blocked != 0 { "VIEWFINDER flash only" } else { "VIEWFINDER holster restored" });
@@ -2440,7 +2448,7 @@ mod game {
         // every other layer. Its left button adds the punches to the native one (which keeps
         // pressing); with a gun out the native left button only shoots. Not while the wheel or the
         // phone has the mouse.
-        let melee = state == "foot" && !gun && !wheel_key && !phone_here && k.cfg.has_section("melee");
+        let melee = !viewfinder && state == "foot" && !gun && !wheel_key && !phone_here && k.cfg.has_section("melee");
         if melee != k.melee {
             k.melee = melee;
             k.log.line(if melee { "MELEE no firearm in hand: [melee] in front (left click punches / swings)" } else { "MELEE firearm in hand: left click only shoots" });

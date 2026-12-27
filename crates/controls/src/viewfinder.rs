@@ -4,6 +4,7 @@ use crate::config::{Config, What};
 
 pub const TAKE: usize = 0x02f; // VIEWFINDER_TAKE_PHOTO
 pub const HOLSTER: usize = 0x048; // TOGGLE_HOLSTER
+pub const WHEEL: usize = 0x04a; // OPEN_WHEEL_MENU
 const ENTER: usize = 0x02e; // VIEWFINDER_ENTER
 const CONTROLS: [usize; 4] = [
     0x194, // FRONTEND_LS (grid)
@@ -27,16 +28,22 @@ pub fn matches(read: impl Fn(usize, u32) -> bool) -> bool {
     !read(ENTER, 3) && CONTROLS.into_iter().all(|id| read(id, 3))
 }
 
+fn single(cfg: &Config, action: &str) -> Option<u16> {
+    let mut keys = cfg.keybind.iter().filter(|(name, _)| name == action);
+    let first = keys.next()?.1;
+    keys.next().is_none().then_some(first)
+}
+
+/// The native wheel can still open even if the mod skipped its wheel layer.
+pub fn shares_wheel(cfg: &Config, flash: Option<u16>) -> bool {
+    flash.is_some() && single(cfg, "OPEN_WHEEL_MENU") == flash
+}
+
 /// Only take ownership if the holster key is also the flash key. Respect
 /// a split layout, secondary bindings and user-defined macros.
 fn shared(cfg: &Config, chain: &[usize]) -> Option<u16> {
-    let single = |action: &str| {
-        let mut keys = cfg.keybind.iter().filter(|(name, _)| name == action);
-        let first = keys.next()?.1;
-        keys.next().is_none().then_some(first)
-    };
-    let key = single("TOGGLE_HOLSTER")?;
-    let flash = single("GAME_MENU_TAB_LEFT")?;
+    let key = single(cfg, "TOGGLE_HOLSTER")?;
+    let flash = single(cfg, "GAME_MENU_TAB_LEFT")?;
     match cfg.lookup(chain, key) {
         None if key == flash => Some(key),
         Some([t]) if !t.tap && !t.toggle && !t.hold && !t.short && t.what == What::Key(flash) => Some(key),
@@ -102,6 +109,22 @@ mod tests {
             CUSTOM.replace("F17 =", "U = TOGGLE_HOLSTER\nF17 ="), CUSTOM.replace("key:F17", "key:F18")] {
             let cfg = config(&text);
             assert_eq!(shared(&cfg, &cfg.chain("foot", false)), None);
+        }
+    }
+
+    #[test]
+    fn mute_only_a_wheel_bound_to_the_single_shared_flash_key() {
+        let z = key_code("Z").unwrap();
+        assert!(shares_wheel(&config(CUSTOM), Some(z)));
+        assert!(!shares_wheel(&config(CUSTOM), None));
+        for other in ["Q = OPEN_WHEEL_MENU\nZ =", "Z = OPEN_WHEEL_MENU\nQ = OPEN_WHEEL_MENU\nZ =", "Z ="] {
+            let cfg = config(&CUSTOM.replace("Z = OPEN_WHEEL_MENU", other));
+            assert_eq!(shared(&cfg, &cfg.chain("foot", false)), Some(z));
+            assert!(!shares_wheel(&cfg, Some(z)));
+        }
+        let actions = include_str!("../../../data/actions.tsv");
+        for (id, name) in [(WHEEL, "OPEN_WHEEL_MENU"), (HOLSTER, "TOGGLE_HOLSTER"), (TAKE, "VIEWFINDER_TAKE_PHOTO")] {
+            assert!(actions.lines().nth(id).unwrap().ends_with(&alloc::format!("\tINPUT_{name}")));
         }
     }
 
