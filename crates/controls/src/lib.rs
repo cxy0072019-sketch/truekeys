@@ -2599,10 +2599,11 @@ mod game {
             k.scope_zoom = Default::default();
         }
         k.scope_zooming = zooming;
-        if watch_interactions {
+        let door_widget = if watch_interactions {
             let pressed = held.iter().any(|c| !k.down.get(c).copied().unwrap_or(false));
-            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release());
-        }
+            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release())
+                .and_then(|visible| k.door.widget_hint(visible))
+        } else { None };
         for &code in &held {
             if phone_here && phone_mouse(code) {
                 continue;
@@ -2807,9 +2808,12 @@ mod game {
             && !shop_tabs && !shop_accept && !pool_shot && !pool_ball && !pool_cue
             && !k.pressure_held && !k.fishing_active && !wheel_held && !wheel_open;
         let ready_before = k.door.ready();
-        let watch = k.door.observe(door_eligible, runtime::take_door_hint(), hooks::learn::read_within);
+        // Prefer a live widget over another simultaneous icon request.
+        // Consume the resolver hint even when the widget is still visible.
+        let hint = door_widget.or(runtime::take_door_hint());
+        let watch = k.door.observe(door_eligible, hint, hooks::learn::read_within);
         if !ready_before && k.door.ready() {
-            k.log.line("DOOR break-in hint confirmed by both action reads");
+            k.log.line("DOOR break-in hint confirmed by isolated MELEE_ATTACK_HOLD_ON");
         }
         hooks::learn::set_tracking(hooks::learn::DOOR_READS, watch);
         let mut door_press = None;
@@ -2818,7 +2822,7 @@ mod game {
                 if k.down.get(&key).copied().unwrap_or(false) || layer_binds(key) {
                     continue;
                 }
-                let src = crate::door::source(&k.cfg, &chain, key);
+                let src = crate::door::source(&k.cfg, &chain, key, &k.interaction_presses);
                 if let Some(pair) = src {
                     door_press = Some(pair);
                     k.log.line(&alloc::format!("DOOR {} -> MELEE_ATTACK_HOLD_ON", config::key_name(key)));
@@ -4179,20 +4183,25 @@ mod game {
             host::lock::Lock::new(crate::prompt_widgets::Widgets::new());
 
         pub fn remember_interaction_widget(widget: usize, vtable: usize, token: &str) {
-            if INTERACTIONS.watches(token) {
+            if INTERACTIONS.watches(token) || crate::door::hint_token(token) {
                 WIDGETS.lock().remember(widget, vtable);
             }
         }
 
-        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) {
+        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) -> Option<bool> {
             static LAST_REFRESH: AtomicU64 = AtomicU64::new(0);
             if !force && now.saturating_sub(LAST_REFRESH.load(Ordering::Relaxed)) < 50 {
-                return;
+                return None;
             }
             // Copy the addresses under the lock. Never block the UI while reading them.
             let widgets = *WIDGETS.lock();
             LAST_REFRESH.store(now, Ordering::Relaxed);
-            widgets.visit(host::os::read_memory, |token| INTERACTIONS.observe(token, now));
+            let mut door = false;
+            widgets.visit(host::os::read_memory, |token| {
+                door |= crate::door::hint_token(token);
+                INTERACTIONS.observe(token, now);
+            });
+            Some(door)
         }
 
         pub fn watch_interactions() -> bool {
