@@ -898,6 +898,21 @@ mod tests {
     }
 
     #[test]
+    fn shared_foot_views_keep_ordinary_foot_interactions_filtered() {
+        let d = def();
+        for key in ["G", "H"] {
+            assert!(!rows_of(&d, "foot", key).is_empty());
+            for page in ["parachute", "lockpick"] {
+                assert!(rows_of(&d, page, key).is_empty(), "{page} exposed {key}");
+            }
+        }
+        let remapped = Doc::parse("[foot]\nZ = JUMP\n[minigame : -]\nQ = COVER\n");
+        assert!(rows_of(&remapped, "parachute", "Z").is_empty());
+        assert!(rows_of(&remapped, "lockpick", "Z").is_empty());
+        assert!(!rows_of(&remapped, "lockpick", "Q").is_empty());
+    }
+
+    #[test]
     fn native_picker_keeps_the_dedicated_helper_and_its_route() {
         let input = def();
         for page in ["foot", "parachute", "lockpick"] {

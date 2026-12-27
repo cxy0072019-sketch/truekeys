@@ -980,9 +980,12 @@ pub fn state_view(model: &Model, state: &'static State) -> View {
                 continue;
             }
             let generic_route = b.words.is_empty() || expanded.iter().any(|w| action_of(w).is_none());
-            // A line written by "This state, live" belongs on its own page. Action
-            // classes are hints for inherited lines, not a reason to hide an edit.
-            let applies = name == own || generic_route || classes.contains("*") || def == "*" || state.classes.iter().any(|c| classes.contains(c));
+            // Keep explicit cross-class edits (e.g. menu actions on Enter) visible.
+            // Parachute and lockpicking share [foot] for editing, but ordinary
+            // on-foot interactions still belong only on the on-foot page.
+            let shared_foot = own == "foot" && state.id != "foot";
+            let explicit = name == own && !(shared_foot && classes.contains("foot"));
+            let applies = explicit || generic_route || classes.contains("*") || def == "*" || state.classes.iter().any(|c| classes.contains(c));
             if !applies { continue; }
             let slot = keys.entry(b.key.clone()).or_default();
             let alias = !b.words.is_empty() && b.words.iter().all(|w| alias_target(w).is_some());
