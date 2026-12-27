@@ -176,6 +176,36 @@ pub struct BindingsTab {
     outside_change: bool,
 }
 
+/// Use the picker's action identities for exact INPUT_ names and ID_ aliases.
+/// Keep partial searches on the physical key, translated label and raw words.
+struct KeySearch {
+    text: String,
+    action: Option<u16>,
+}
+
+impl KeySearch {
+    fn new(query: &str) -> Self {
+        let text = query.trim().to_ascii_lowercase();
+        let action = if text.is_empty() { None } else { actions::find(&text).map(|a| a.index) };
+        Self { text, action }
+    }
+
+    fn matches(&self, key: &str, slot: Option<&model::Slot>) -> bool {
+        let text = self.text.as_str();
+        text.is_empty()
+            || key.to_ascii_lowercase().contains(text)
+            || key_label(key).to_ascii_lowercase().contains(text)
+            || slot.is_some_and(|s| s.controls.iter().any(|c| {
+                c.label.to_ascii_lowercase().contains(text)
+                    || c.words.iter().any(|w| {
+                        w.to_ascii_lowercase().contains(text)
+                            || self.action.is_some_and(|id| model::action_of(w)
+                                .and_then(|name| actions::find(&name)).is_some_and(|a| a.index == id))
+                    })
+            }))
+    }
+}
+
 impl BindingsTab {
     pub fn new() -> Self {
         #[allow(unused_mut)]
@@ -773,7 +803,7 @@ impl BindingsTab {
     /// The keyboard, the navigation block, the numpad (when shown) and the mouse.
     fn board(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
         let state = self.state;
-        let search = self.search.trim().to_ascii_lowercase();
+        let search = KeySearch::new(&self.search);
         let Some(ed) = self.ed.as_mut() else { return };
         let (view, def) = ed.views(state);
         let view = view.clone();
@@ -848,7 +878,7 @@ impl BindingsTab {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn keycap(&mut self, ui: &mut egui::Ui, shared: &mut Shared, view: &View, def: &View, key: &str, cap: &str, rect: Rect, search: &str) {
+    fn keycap(&mut self, ui: &mut egui::Ui, shared: &mut Shared, view: &View, def: &View, key: &str, cap: &str, rect: Rect, search: &KeySearch) {
         let slot = view.keys.get(key);
         let primary = slot.and_then(model::primary);
         let extra = slot.map_or(0, model::extra_count);
@@ -856,10 +886,7 @@ impl BindingsTab {
         let selected = self.selected.as_deref() == Some(key);
         let id = ui.id().with(("cap", key));
         let resp = ui.interact(rect, id, Sense::click_and_drag());
-        let matches = search.is_empty()
-            || key.to_ascii_lowercase().contains(search)
-            || key_label(key).to_ascii_lowercase().contains(search)
-            || slot.is_some_and(|s| s.controls.iter().any(|c| c.label.to_ascii_lowercase().contains(search) || c.words.iter().any(|w| w.to_ascii_lowercase().contains(search))));
+        let matches = search.matches(key, slot);
         let dim = if matches { 1.0 } else { 0.25 };
         // While a key is dragged, egui reports no hover on the others: use the pointer itself.
         let pointer = ui.input(|i| i.pointer.latest_pos());
@@ -1757,6 +1784,28 @@ fn banner(ui: &mut egui::Ui, color: Color32, text: &str, buttons: Option<&mut dy
 mod language_tests {
     use super::*;
     use crate::i18n::{self, Language};
+    #[test]
+    fn keyboard_and_picker_agree_on_canonical_attack_names_in_both_languages() {
+        let id = actions::find("ATTACK").unwrap().index;
+        let model = Model::build(&Doc::parse(crate::editor::default_ini()));
+        for lang in [Language::English, Language::SimplifiedChinese, Language::English] {
+            i18n::set(lang);
+            let view = model::state_view(&model, model::state("foot").unwrap());
+            let attack = Some(&view.keys["Mouse1"]);
+            for query in [" INPUT_ATTACK ", "input_attack", &format!("ID_{id:X}")] {
+                let find = KeySearch::new(query);
+                assert!(find.matches("Mouse1", attack), "{query}");
+                assert!(!find.matches("W", view.keys.get("W")));
+            }
+            assert!(KeySearch::new("mous").matches("Mouse1", attack));
+            assert!(KeySearch::new(" ").matches("W", None));
+            assert!(!KeySearch::new("INPUT_UNKNOWN_F00").matches("Mouse1", attack));
+            if lang == Language::SimplifiedChinese {
+                assert!(KeySearch::new("攻击").matches("Mouse1", attack));
+            }
+        }
+    }
+
     #[test]
     fn switching_display_preserves_unsaved_input_history_and_bindings_in_every_state() {
         let mut tab = BindingsTab::new();
