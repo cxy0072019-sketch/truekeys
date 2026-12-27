@@ -84,7 +84,7 @@ impl Profiles {
 
     pub fn text(&self, id: &str) -> Option<String> {
         self.get(id)?;
-        read_text(&self.file_of(id))
+        super::files::read_checked(&self.file_of(id)).ok()
     }
 
     /// A new profile at the end of the list.
@@ -183,5 +183,15 @@ mod tests {
         again.remove(&b.id).unwrap();
         assert_eq!(Profiles::load(&d).list.len(), 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_malformed_preset_cannot_be_applied_as_replacement_characters() {
+        let d = std::env::temp_dir().join(format!("truekeys-invalid-preset-{}", std::process::id()));
+        let mut profiles = Profiles::load(&d);
+        let p = profiles.create("Driving", "[foot]\nW = MOVE_UD\n").unwrap();
+        std::fs::write(profiles.file_of(&p.id), b"[foot]\nW = \xff\n").unwrap();
+        assert!(profiles.text(&p.id).is_none());
+        let _ = std::fs::remove_dir_all(d);
     }
 }
