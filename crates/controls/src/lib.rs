@@ -2612,7 +2612,9 @@ mod game {
             }
             let pressed = !k.down.get(&code).copied().unwrap_or(false);
             if pressed && watch_interactions {
-                if let Some(label) = k.interaction_presses.press(&k.cfg, &chain, &runtime::INTERACTIONS, code, now) {
+                if let Some(label) = k.interaction_presses.press_with_swing(
+                    &k.cfg, &chain, &runtime::INTERACTIONS, code, now, skip_native,
+                ) {
                     if k.interaction_presses.awaiting_release_for(code) {
                         host::log::line(format_args!("truekeys: {label} prompt, melee only on short release"));
                     } else {

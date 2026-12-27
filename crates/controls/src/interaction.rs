@@ -163,6 +163,8 @@ impl Hints {
                 (
                     h.hold(now),
                     h.label != "THROW_CANCEL",
+                    // A generic attack icon can refresh after the real interaction.
+                    h.source == "melee" && h.label == "ATTACK",
                     core::cmp::Reverse(h.seen),
                 )
             })
@@ -272,13 +274,19 @@ impl Presses {
         });
     }
 
-    pub fn press(
+    #[cfg(test)]
+    fn press(&mut self, cfg: &Config, chain: &[usize], hints: &Hints, code: u16, now: u64) -> Option<String> {
+        self.press_with_swing(cfg, chain, hints, code, now, None)
+    }
+
+    pub fn press_with_swing(
         &mut self,
         cfg: &Config,
         chain: &[usize],
         hints: &Hints,
         code: u16,
         now: u64,
+        swing: Option<u16>,
     ) -> Option<String> {
         if self.0.iter().any(|guard| guard.code == code) {
             return None;
@@ -296,6 +304,11 @@ impl Presses {
         let (label, source, hold) = hints.for_button(code, source, now, |h| {
             (h.label.clone(), h.source, h.hold(now))
         })?;
+        // The knife advertises ATTACK even outside aim. That alone is
+        // not an interaction prompt and must not turn a swing into a throw.
+        if swing == Some(code) && source == "melee" && label == "ATTACK" {
+            return None;
+        }
         let (alias, filtered) = without_melee(cfg, targets)?;
         self.0.push(Guard {
             code,
@@ -940,7 +953,11 @@ mod tests {
         let mut input = Presses::default();
         let mut attack = AttackPress::default();
         hints.observe("INPUT_CONTEXT_RT", 20);
-        assert!(input.press(&cfg, &chain, &hints, key, 21).is_some());
+        hints.observe("INPUT_ATTACK", 21);
+        assert_eq!(
+            input.press_with_swing(&cfg, &chain, &hints, key, 22, Some(key)).as_deref(),
+            Some("CONTEXT_RT")
+        );
 
         // The prompt can vanish on the first frame. Native must still get
         // this press, and the extra swing must stay off until release.
@@ -953,9 +970,33 @@ mod tests {
 
         input.finish_frame(&cfg, Some(&chain), &hints, &[], 300);
         attack.step(&cfg, &[], CloseRange::ThrowableMelee, false, true);
-        assert!(input.press(&cfg, &chain, &hints, key, 350).is_none());
+        assert!(input.press_with_swing(&cfg, &chain, &hints, key, 350, Some(key)).is_none());
         let (block, _) = attack.step(&cfg, &[key], CloseRange::ThrowableMelee, false, true);
         assert_eq!(input.unclaimed_attack(block), Some(key));
         assert!(!input.lookup(&cfg, &chain, key).unwrap().is_empty());
+    }
+
+    #[test]
+    fn generic_attack_does_not_take_a_knife_swing_away_from_the_melee_layer() {
+        use crate::weapons::{AttackPress, CloseRange};
+        let cfg = stock();
+        let key = key_code("Mouse1").unwrap();
+        let chain = cfg.with_layer(cfg.chain("foot", false), "melee");
+        for text in ["INPUT_ATTACK", "~INPUTHC_0x07ce1e61~"] {
+            let hints = configured(&cfg);
+            let mut input = Presses::default();
+            hints.observe(text, 10);
+            let mut press = AttackPress::default();
+            let (block, _) = press.step(&cfg, &[key], CloseRange::ThrowableMelee, false, true);
+            assert!(input.press_with_swing(&cfg, &chain, &hints, key, 11, block).is_none());
+            assert_eq!(input.unclaimed_attack(block), Some(key));
+            assert!(!input.lookup(&cfg, &chain, key).unwrap().is_empty());
+
+            // Without an exclusive knife swing, keep #214's ordinary
+            // item disposal and fetch prompts on the native path.
+            let mut ordinary = Presses::default();
+            assert!(ordinary.press_with_swing(&cfg, &chain, &hints, key, 11, None).is_some());
+            assert!(ordinary.lookup(&cfg, &chain, key).unwrap().is_empty());
+        }
     }
 }
