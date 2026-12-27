@@ -1280,3 +1280,43 @@ fn a_wheel_or_tap_needs_one_more_screen_update_before_saving() {
     assert_eq!(p.writes, 0);
     assert!(p.alert.is_none());
 }
+
+#[test]
+fn a_missing_extra_key_cannot_return_through_add_swap_or_reset() {
+    for (selector, old_line) in [
+        ("foot=>LOOK_BEHIND", "Mouse3 = key:C"),
+        ("common=>FRONTEND_PAUSE", "P = key:Esc"),
+        ("menu=>GAME_MENU_EXTRA_OPTION", "Tab = key:Y"),
+        ("map=>FRONTEND_X", "Mouse3 = key:R"),
+        ("map=key:F13", "Mouse4 = key:F13"),
+        ("map=>FRONTEND_RB", "Mouse5 = key:E"),
+    ] {
+        let r = ROWS.iter().position(|r| r.lines == selector).unwrap();
+        let file = STOCK.replacen(&format!("\n{old_line}"), "\n", 1);
+        assert_ne!(file.len(), STOCK.len());
+        let mut p = Pc::new(&file, US);
+        p.accept(r);
+        p.press(code("F8"));
+        expect_closed(&p, &file);
+        assert_eq!(p.key(r), "Not set (App)");
+        p.answer(true);
+        p.settle();
+        p.ui.restore_all(false);
+        p.run(3);
+        expect_closed(&p, &file);
+        p.ui.answers.push((About::Swap(vec![(r, code("F8"))]), true));
+        p.run(3);
+        expect_closed(&p, &file);
+        p.answer(true);
+        p.settle();
+        p.accept(row(0, "Move Forward"));
+        p.press(code("F8"));
+        assert_eq!(p.writes, 1);
+        assert_eq!(p.d.keys[r], None);
+        let mut existing = Pc::stock();
+        existing.accept(r);
+        existing.press(code("F8"));
+        assert_eq!(existing.writes, 1);
+        assert_eq!(existing.d.keys[r], Some(code("F8")));
+    }
+}

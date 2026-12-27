@@ -189,6 +189,19 @@ pub fn legacy_pad_row(row: usize) -> bool {
     marks(row).any(|(_, mark)| mark.starts_with("pad:"))
 }
 
+// Some old files gave these functions a second key. Moving an existing
+// alias is fine, but a removed alias must not come back from the defaults.
+fn extra_alias(row: usize) -> bool {
+    matches!(ROWS[row].lines, "foot=>LOOK_BEHIND" | "common=>FRONTEND_PAUSE" | "menu=>GAME_MENU_EXTRA_OPTION"
+        | "map=>FRONTEND_X" | "map=key:F13" | "map=>FRONTEND_RB")
+}
+
+pub fn adds_extra_alias(before: &[Option<u16>], text: &str) -> bool {
+    let mut doc = None;
+    before.iter().enumerate().any(|(r, key)| key.is_none() && extra_alias(r)
+        && key_source(doc.get_or_insert_with(|| Doc::new(text)), r).0.is_some())
+}
+
 /// A missing function gets its stock lines from `add`. A function already on a
 /// non-native line in a custom file keeps using that line.
 pub fn page_keys(text: &str, stock: &str) -> (Vec<Option<u16>>, Vec<bool>) {
@@ -198,7 +211,7 @@ pub fn page_keys(text: &str, stock: &str) -> (Vec<Option<u16>>, Vec<bool>) {
         let (key, native) = key_source(&doc, r);
         let adds_native = key.is_none() && !ROWS[r].native.is_empty()
             && key_source(from.get_or_insert_with(|| Doc::new(stock)), r).1;
-        (key, native || adds_native || legacy_pad_row(r))
+        (key, native || adds_native || legacy_pad_row(r) || (key.is_none() && extra_alias(r)))
     }).unzip()
 }
 

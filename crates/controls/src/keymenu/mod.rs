@@ -909,7 +909,7 @@ impl Driver {
         let before = Config::parse(&self.text).0;
         let after = Config::parse(text).0;
         let unchanged = pad_bindings(&before).eq(pad_bindings(&after));
-        unchanged && same_native(&before, &after)
+        unchanged && same_native(&before, &after) && !rebind::adds_extra_alias(&self.keys, text)
     }
 
     /// Only restore a single, unchanged set of native actions. Parse the two
