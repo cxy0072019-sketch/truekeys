@@ -57,11 +57,13 @@ mod confine;
 mod device;
 mod interaction;
 mod prompt_widgets;
+mod door;
 mod native_host;
 mod phone_call;
 #[cfg(not(test))]
 mod phone_hud;
 mod phone_navigation;
+mod viewfinder;
 mod tap_hold;
 #[cfg_attr(test, allow(dead_code))]
 mod vodka;
@@ -461,6 +463,7 @@ mod game {
         grate: crate::grate::Grate,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
+        door: crate::door::Door,
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
         /// held for the game when they went down.
         talk_shut: Vec<u16>,
@@ -655,6 +658,7 @@ mod game {
         phone_navigation: crate::phone_navigation::PhoneNavigation,
         /// When the weapon wheel's key was last held; a blocked wheel step was logged.
         wheel_key_ms: u64,
+        viewfinder: crate::viewfinder::Viewfinder,
         wheel_ui_noted: bool,
         /// Keys hold the right stick (`pad:RS_*`).
         rstick_keys: bool,
@@ -2451,8 +2455,35 @@ mod game {
         let car_shop = state == "car" && (shop_tabs || shop_accept);
         let binding_state = if car_shop { "foot" } else { state };
         let mut chain = k.cfg.chain(binding_state, aim);
+        // The viewfinder closes the phone HUD but still polls the flash binding.
+        // The physical key reaches the host directly, independently of the alias.
+        let keyboard_live = focus.is_some() && world && !pad_mode;
+        let camera_keys = keyboard_live && own_pad && !in_vehicle
+            && binding_state == "foot" && !phone_here && !minigame;
+        // SAFETY: as for play_state. The hooks only compare these addresses.
+        let state_for = |id| unsafe { hooks::action_state(base, id) }.unwrap_or(0);
+        hooks::SHUTTER_STATE.store(if camera_keys { state_for(crate::viewfinder::TAKE) } else { 0 }, Ordering::Relaxed);
+        let watch_camera = camera_keys && crate::viewfinder::recent(
+            hooks::learn::frame(), hooks::SHUTTER_FRAME.load(Ordering::Relaxed),
+        );
+        hooks::learn::set_tracking(hooks::learn::VIEWFINDER_READS, watch_camera);
+        let viewfinder = watch_camera && crate::viewfinder::matches(hooks::learn::read_within);
+        // Closing Snapmatic can briefly show the phone or a menu. Neither
+        // may turn an existing flash hold into a new shortcut before key-up.
+        let flash = k.viewfinder.step(keyboard_live, viewfinder, &k.cfg, &chain, &held);
+        if let Some(key) = flash.filter(|_| !viewfinder) {
+            held.retain(|&c| c != key);
+        }
+        let blocked = if flash.is_some() { state_for(crate::viewfinder::HOLSTER) } else { 0 };
+        let blocked_wheel = if crate::viewfinder::shares_wheel(&k.cfg, flash) { state_for(crate::viewfinder::WHEEL) } else { 0 };
+        hooks::MUTED_WHEEL.store(blocked_wheel, Ordering::Relaxed);
+        if hooks::MUTED_HOLSTER.load(Ordering::Relaxed) != blocked {
+            hooks::MUTED_HOLSTER.store(blocked, Ordering::Relaxed);
+            k.log.line(if blocked != 0 { "VIEWFINDER flash only" } else { "VIEWFINDER holster restored" });
+        }
         // A key holding the weapon wheel (Tab = pad:LB): the [wheel] section first, no aim layer.
         let wheel_key = held.iter().any(|&c| {
+            if flash == Some(c) { return false; }
             k.cfg.lookup(&chain, c).is_some_and(Config::holds_wheel)
                 || k.cfg.keybind.iter().any(|(n, kc)| *kc == c && n == "OPEN_WHEEL_MENU")
         });
@@ -2471,7 +2502,7 @@ mod game {
                 }
             }
         }
-        let melee_ready = state == "foot" && !wheel_key && !phone_here && k.cfg.has_section("melee");
+        let melee_ready = !viewfinder && state == "foot" && !wheel_key && !phone_here && k.cfg.has_section("melee");
         let melee = melee_ready && close_range.melee_layer(gun, aim);
         let (skip_native, skip_alias) = k.attack_press.step(
             &k.cfg, &held, close_range, aim,
@@ -2651,10 +2682,11 @@ mod game {
             k.scope_zoom = Default::default();
         }
         k.scope_zooming = zooming;
-        if watch_interactions {
+        let door_widget = if watch_interactions {
             let pressed = held.iter().any(|c| !k.down.get(c).copied().unwrap_or(false));
-            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release());
-        }
+            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release())
+                .and_then(|visible| k.door.widget_hint(visible))
+        } else { None };
         for &code in &held {
             if phone_here && phone_mouse(code) {
                 continue;
@@ -2864,6 +2896,38 @@ mod game {
         if let_go != k.pressure_let_go {
             k.pressure_let_go = let_go;
             k.log.line(if let_go { "PRESSURE trigger buttons let go for the game" } else { "PRESSURE trigger buttons pressed for the game again" });
+        }
+        // Break In uses one native action. The input group also presses
+        // ATTACK and the punch actions, which can cancel a stationary kick.
+        let door_eligible = focus.is_some() && world && state == "foot" && !in_vehicle && !viewfinder
+            && !pad_mode && !aim && !phone_here && !on_map && !minigame && !k.picker_open
+            && !shop_tabs && !shop_accept && !pool_shot && !pool_ball && !pool_cue
+            && !k.pressure_held && !k.fishing_active && !wheel_held && !wheel_open;
+        let ready_before = k.door.ready();
+        // Prefer a live widget over another simultaneous icon request.
+        // Consume the resolver hint even when the widget is still visible.
+        let hint = door_widget.or(runtime::take_door_hint());
+        let watch = k.door.observe(door_eligible, hint, hooks::learn::read_within);
+        if !ready_before && k.door.ready() {
+            k.log.line("DOOR break-in hint confirmed by isolated MELEE_ATTACK_HOLD_ON");
+        }
+        hooks::learn::set_tracking(hooks::learn::DOOR_READS, watch);
+        let mut door_press = None;
+        if k.door.ready() {
+            for &key in &held {
+                if k.down.get(&key).copied().unwrap_or(false) || layer_binds(key) || skip_alias == Some(key) {
+                    continue;
+                }
+                let src = crate::door::source(&k.cfg, &chain, key, &k.interaction_presses);
+                if let Some(pair) = src {
+                    door_press = Some(pair);
+                    k.log.line(&alloc::format!("DOOR {} -> MELEE_ATTACK_HOLD_ON", config::key_name(key)));
+                    break;
+                }
+            }
+        }
+        if k.door.route(now, door_press, &held, &mut virt) {
+            values.entry(crate::door::HOLD).or_insert(1.0);
         }
         virt.sort_unstable();
         virt.dedup();
@@ -4003,6 +4067,7 @@ mod game {
                 kb_dev: 0xFF,
                 grate: Default::default(),
                 virt_down: Vec::new(),
+                door: Default::default(),
                 talk_shut: Vec::new(),
                 picker_open: false,
                 picker_scan_at: 0,
@@ -4114,6 +4179,7 @@ mod game {
                 phone_accept_until: 0,
                 phone_navigation: Default::default(),
                 wheel_key_ms: 0,
+                viewfinder: Default::default(),
                 wheel_ui_noted: false,
                 rstick_keys: false,
                 dev: crate::devtools::Dev::new(),
@@ -4187,6 +4253,27 @@ mod game {
             (CUT_HINT.load(Ordering::Relaxed), HORIZONTAL_HINT.load(Ordering::Relaxed))
         }
 
+        // Only the keycap renderer reports an actual on-screen prompt.
+        // 0: no update, 1: break in, 2: ordinary interact (door open).
+        static DOOR_HINT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        pub fn note_door_hint(action: &str) {
+            match action {
+                "MELEE_ATTACK_HOLD_ON" => DOOR_HINT.store(1, Ordering::Relaxed),
+                "ID_2A5" => DOOR_HINT.store(2, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+        pub(super) fn take_door_hint() -> Option<bool> {
+            if DOOR_HINT.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+            match DOOR_HINT.swap(0, Ordering::Relaxed) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            }
+        }
+
         static SHOP_HINTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
         pub(super) static INTERACTIONS: crate::interaction::Hints = crate::interaction::Hints::new();
@@ -4195,20 +4282,25 @@ mod game {
             host::lock::Lock::new(crate::prompt_widgets::Widgets::new());
 
         pub fn remember_interaction_widget(widget: usize, vtable: usize, token: &str) {
-            if INTERACTIONS.watches(token) {
+            if INTERACTIONS.watches(token) || crate::door::hint_token(token) {
                 WIDGETS.lock().remember(widget, vtable);
             }
         }
 
-        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) {
+        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) -> Option<bool> {
             static LAST_REFRESH: AtomicU64 = AtomicU64::new(0);
             if !force && now.saturating_sub(LAST_REFRESH.load(Ordering::Relaxed)) < 50 {
-                return;
+                return None;
             }
             // Copy the addresses under the lock. Never block the UI while reading them.
             let widgets = *WIDGETS.lock();
             LAST_REFRESH.store(now, Ordering::Relaxed);
-            widgets.visit(host::os::read_memory, |token| INTERACTIONS.observe(token, now));
+            let mut door = false;
+            widgets.visit(host::os::read_memory, |token| {
+                door |= crate::door::hint_token(token);
+                INTERACTIONS.observe(token, now);
+            });
+            Some(door)
         }
 
         pub fn watch_interactions() -> bool {

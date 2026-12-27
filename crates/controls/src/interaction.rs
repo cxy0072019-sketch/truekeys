@@ -45,7 +45,7 @@ impl Hint {
 
 pub(crate) struct Hints(Lock<Vec<Hint>>);
 
-fn token_id(part: &str) -> Option<u32> {
+pub(crate) fn token_id(part: &str) -> Option<u32> {
     let name = part
         .trim()
         .trim_start_matches('~')
@@ -275,7 +275,7 @@ impl Presses {
     }
 
     #[cfg(test)]
-    fn press(&mut self, cfg: &Config, chain: &[usize], hints: &Hints, code: u16, now: u64) -> Option<String> {
+    pub(crate) fn press(&mut self, cfg: &Config, chain: &[usize], hints: &Hints, code: u16, now: u64) -> Option<String> {
         self.press_with_swing(cfg, chain, hints, code, now, None)
     }
 
