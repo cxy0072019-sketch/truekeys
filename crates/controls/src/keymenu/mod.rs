@@ -1,7 +1,7 @@
 //! The key page: a "Key Bindings" row in the pause menu that opens a page of the game's own
-//! Settings rows, one per function, its key on the right. Accept on a row asks for a key with the
+//! Settings rows, one per function, its key on the right. Accept on an editable row asks for a key with the
 //! game's own alert; a key that is taken can be swapped; the choice goes into truekeys.ini and
-//! counts at once.
+//! counts at once. Native bindings need the app with the game closed.
 //!
 //! What is here has no game in it: what the page shows ([`groups`], [`Labels`]), the questions
 //! ([`Ui`]) and what an answer does to the file ([`Driver`]). `game` puts it on the game's screen,
@@ -10,6 +10,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU8, Ordering::{Acquire, Release}};
 
 use crate::config::{key_code, key_name, Config, Mouse, WHEEL_DOWN, WHEEL_UP};
@@ -110,6 +111,7 @@ pub fn label_of(item: Item) -> &'static str {
 }
 pub fn help_of(item: Item) -> &'static str {
     match setting_of(item).map_or_else(|| ROWS[item].help, |s| s.help) {
+        "" if ROWS.get(item).is_some_and(|r| !r.native.is_empty()) => "For keys marked (App), close the game and use Bindings in the truekeys app.",
         "" => "Click it, then press the key you want.",
         h => h,
     }
@@ -317,6 +319,8 @@ pub enum Do {
     Listen(usize),
     /// This row back to its default.
     Restore(Item),
+    /// Check the proposed reset before asking the player to confirm.
+    RestoreAll(bool),
     Set(Item, i32),
     /// The page opened: the player may have another keyboard layout now.
     Opened,
@@ -389,6 +393,21 @@ impl Ui {
     fn ask(&mut self, ask: Ask) {
         self.ask = Some(ask);
         self.close = true;
+    }
+    fn needs_app(&mut self, changed_on_disk: bool) {
+        self.note("KEYMENU native bindings need the app with the game closed".to_string());
+        let (title, body) = if changed_on_disk {
+            ("Bindings changed on disk", "truekeys.ini has different native bindings. Close the game and review the Bindings tab in the truekeys app.")
+        } else {
+            ("Change native keys in the app", "Nothing was saved. Close the game and use the Bindings tab in the truekeys app to make this change.")
+        };
+        self.ask(Ask {
+            about: About::Told,
+            title,
+            body: body.to_string(),
+            yes: "OK",
+            no: "",
+        });
     }
     fn hush(&mut self) {
         self.ask = None;
@@ -479,9 +498,12 @@ impl Ui {
 
     /// "Restore all" on one of our tabs.
     pub fn restore_all(&mut self, mouse: bool) {
-        if self.busy() {
-            return;
+        if !self.busy() {
+            self.want(Do::RestoreAll(mouse));
         }
+    }
+
+    fn confirm_restore(&mut self, mouse: bool) {
         let (about, title, body, yes) = if mouse {
             (About::AllMouse, "Restore the mouse settings?", "Every mouse setting of this page goes back to its default. Your keys stay as they are.", "Restore")
         } else {
@@ -594,7 +616,7 @@ pub struct Labels {
     /// The keys' names; "Press a key" for the one asked for.
     pub keys: Vec<String>,
     pub settings: Vec<i32>,
-    /// Per item: not its default.
+    /// Per item: light up the game's Restore Default button.
     pub changed: Vec<bool>,
 }
 
@@ -610,11 +632,14 @@ pub struct Driver {
     stock_mouse: Mouse,
     letters: [u8; 26],
     keys: Vec<Option<u16>>,
+    /// Moving this row alone would change a native binding.
+    app_only: Vec<bool>,
     /// Settings on their way into the file, and since when nothing more came.
     pending: Vec<(Item, i32)>,
     pending_at: u64,
     /// Pending clicks, answers and slider values belonged to the previous document.
     reloaded: bool,
+    native_mismatch: bool,
     accept_was: bool,
     /// [`Driver::labels`] may be other ones now.
     new: bool,
@@ -626,15 +651,56 @@ const SETTLE_MS: u64 = 350;
 /// The stock truekeys.ini, for the defaults.
 const STOCK: &str = include_str!("../../../../config/truekeys.ini");
 
+// Use the game's parser, including split axes, duplicates, aliases and the legacy keybind option.
+// Order matters for multiple sources on one action. Never split an edit between live and deferred parts.
+fn same_native(a: &Config, b: &Config) -> bool {
+    a.keybind == b.keybind && a.rebind == b.rebind && a.rebind_copy == b.rebind_copy
+}
+
+// A later [options] keybind can mask edits to [native]. Keep each complete
+// section intact, including the header, comments, blank lines and line endings.
+fn native_sections(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut at = text.len() - body.len();
+    let mut headers = body.split_inclusive('\n').filter_map(move |raw| {
+        let start = at;
+        at += raw.len();
+        let name = raw.split('#').next()?.trim().strip_prefix('[')?.strip_suffix(']')?;
+        Some((start, name.split(':').next()?.trim() == "native"))
+    }).peekable();
+    core::iter::from_fn(move || {
+        let (start, _) = headers.find(|(_, native)| *native)?;
+        let end = headers.peek().map_or(text.len(), |h| h.0);
+        Some(start..end)
+    })
+}
+
+fn native_lines(text: &str) -> impl Iterator<Item = &str> {
+    native_sections(text).map(|span| &text[span])
+}
+
+fn one_native_section(text: &str) -> Option<Range<usize>> {
+    let mut sections = native_sections(text);
+    let first = sections.next()?;
+    sections.next().is_none().then_some(first)
+}
+
 impl Driver {
+    /// Reload an external edit only if the current native bindings can stay in place.
+    pub fn accepts_reload(&mut self, current: &Config, next: &Config) -> bool {
+        self.native_mismatch = !same_native(current, next);
+        self.reloaded |= self.native_mismatch;
+        !self.native_mismatch
+    }
+
     /// The file as it was just read. `letters`: the letters of the player's keyboard
     /// ([`rebind::letters`]).
     pub fn loaded(&mut self, text: &str, mouse: &Mouse, letters: [u8; 26]) {
         self.reloaded |= !self.stock.is_empty() && self.text != text;
         self.text = text.to_string();
         self.mouse = mouse.clone();
-        self.keys = rebind::keys(text);
         self.layout(letters);
+        (self.keys, self.app_only) = rebind::page_keys(text, &self.stock);
     }
     /// A timestamp and file length can survive an external edit. Legacy text remains
     /// readable, but the page can only save a file it decoded byte for byte.
@@ -661,12 +727,17 @@ impl Driver {
         let waiting = self.wait.row();
         let settings: Vec<i32> = (0..SETTINGS.len()).map(|i| self.value(i)).collect();
         Labels {
-            keys: self.keys.iter().enumerate().map(|(i, k)| match k {
-                _ if waiting == Some(i) => "Press a key".to_string(),
-                Some(k) => name(*k),
-                None => "Not set".to_string(),
+            keys: self.keys.iter().enumerate().map(|(i, k)| {
+                if waiting == Some(i) {
+                    return "Press a key".to_string();
+                }
+                let mut label = k.map_or_else(|| "Not set".to_string(), name);
+                if self.app_only[i] {
+                    label.push_str(" (App)");
+                }
+                label
             }).collect(),
-            changed: self.keys.iter().zip(&self.stock_keys).map(|(a, b)| a != b)
+            changed: self.keys.iter().zip(&self.stock_keys).enumerate().map(|(i, (a, b))| !self.app_only[i] && a != b)
                 .chain(settings.iter().zip(SETTINGS).map(|(v, s)| *v != value_in(&self.stock_mouse, s)))
                 .collect(),
             settings,
@@ -699,6 +770,16 @@ impl Driver {
                 return Some(self.moved(&m));
             }
             Plan::Move(m) => {
+                if let Some(&(other, _)) = m.iter().find(|(i, _)| self.app_only[*i]) {
+                    ui.ask(Ask {
+                        about: About::Taken(row),
+                        title: "This swap would move a native key",
+                        body: format!("Using {} would also change \"{}\". Choose another key, or close the game and use Bindings in the truekeys app.", name(key), full_name(other, Some(row))),
+                        yes: "Choose Another Key",
+                        no: "Cancel",
+                    });
+                    return None;
+                }
                 let old = self.keys[row];
                 let on = |k: u16| {
                     let names: Vec<String> = m.iter().filter(|x| x.1 == k).map(|x| full_name(x.0, Some(row))).collect();
@@ -732,6 +813,44 @@ impl Driver {
         Change { text, what: what.join(", "), keep_old: false }
     }
 
+    fn can_edit(&self, row: usize) -> bool {
+        !self.native_mismatch && self.app_only.get(row) == Some(&false)
+    }
+
+    fn can_apply(&self, text: &str) -> bool {
+        !self.native_mismatch && native_lines(&self.text).eq(native_lines(text))
+            && same_native(&Config::parse(&self.text).0, &Config::parse(text).0)
+    }
+
+    /// Only restore a single, unchanged set of native actions. Parse the two
+    /// sections in isolation so an old keybind option cannot hide a difference.
+    fn restored_keys(&self) -> Option<String> {
+        let original = &self.text[one_native_section(&self.text)?];
+        let stock = self.stock.trim_start_matches('\u{feff}');
+        let mut text = rebind::restored(&self.text, stock).replace("\r\n", "\n");
+        if self.text.split_once('\n').is_some_and(|(first, _)| first.ends_with('\r')) {
+            text = text.replace('\n', "\r\n");
+        }
+        if self.text.starts_with('\u{feff}') {
+            text.insert(0, '\u{feff}');
+        }
+        let span = one_native_section(&text)?;
+        // Moving a final section into the middle must not join the next
+        // header to its last action or comment. Adding a newline edits it too.
+        if span.end < text.len() && !original.ends_with('\n') {
+            return None;
+        }
+        if original != &text[span.clone()] {
+            let (before, notes) = Config::parse(original);
+            let (after, problems) = Config::parse(&text[span.clone()]);
+            if !notes.is_empty() || !problems.is_empty() || !same_native(&before, &after) {
+                return None;
+            }
+            text.replace_range(span, original);
+        }
+        Some(text)
+    }
+
     /// One frame, as [`Driver::frame`], noting whether the page has to show something else.
     #[allow(clippy::too_many_arguments)]
     pub fn step(&mut self, ui: &mut Ui, now: u64, accept: bool, down: &dyn Fn(Option<u16>) -> Option<u16>, wheel: i32, letters: &dyn Fn() -> [u8; 26], name: &dyn Fn(u16) -> String) -> Option<Change> {
@@ -745,6 +864,10 @@ impl Driver {
             ui.todo.clear();
             ui.answers.clear();
             ui.accept = false;
+            if self.native_mismatch {
+                ui.needs_app(true);
+                return None;
+            }
             ui.ask(Ask {
                 about: About::Told,
                 title: "Bindings changed",
@@ -755,8 +878,19 @@ impl Driver {
             return None;
         }
         let was = (self.wait.row, self.pending.len(), self.letters);
+        let asking = ui.ask.is_none();
         let change = self.frame(ui, now, accept, down, wheel, letters, name);
         self.new |= was != (self.wait.row, self.pending.len(), self.letters);
+        // Check the complete proposal before asking about a swap and again before any write.
+        // Even a walking key can move a native action on another row.
+        let swap = match ui.ask.as_ref().map(|a| &a.about) {
+            Some(About::Swap(m)) if asking => Some(self.moved(m)),
+            _ => None,
+        };
+        if change.as_ref().or(swap.as_ref()).is_some_and(|c| !self.can_apply(&c.text)) {
+            ui.needs_app(self.native_mismatch);
+            return None;
+        }
         change
     }
 
@@ -778,6 +912,25 @@ impl Driver {
                     self.layout(letters());
                 }
                 Do::Listen(row) => self.listen(ui, row, now, name),
+                Do::RestoreAll(mouse) => {
+                    if ui.busy() {
+                        continue;
+                    }
+                    if self.native_mismatch {
+                        ui.needs_app(true);
+                    } else if !mouse && self.restored_keys().is_none_or(|text| !self.can_apply(&text)) {
+                        ui.note("KEYMENU restore needs the app with the game closed".to_string());
+                        ui.ask(Ask {
+                            about: About::Told,
+                            title: "Restore keys in the app",
+                            body: "The reset would change native keys or replace a section that could not be verified. Close the game and use Bindings in the truekeys app.".to_string(),
+                            yes: "OK",
+                            no: "",
+                        });
+                    } else {
+                        ui.confirm_restore(mouse);
+                    }
+                }
                 Do::Set(item, v) => {
                     self.pending.retain(|p| p.0 != item);
                     self.pending.push((item, v));
@@ -790,6 +943,7 @@ impl Driver {
                         self.pending_at = now;
                     }
                     None if ui.busy() => {}
+                    None if !self.can_edit(item) => ui.needs_app(self.native_mismatch),
                     None => {
                         let change = match self.stock_keys.get(item).copied().flatten() {
                             Some(key) => self.put(ui, item, key, name),
@@ -811,7 +965,10 @@ impl Driver {
                 About::Swap(m) if yes => return Some(self.moved(&m)),
                 About::Taken(row) if yes => self.listen(ui, row, now, name),
                 About::AllKeys if yes => {
-                    let text = rebind::restored(&self.text, &self.stock);
+                    let Some(text) = self.restored_keys() else {
+                        ui.needs_app(self.native_mismatch);
+                        return None;
+                    };
                     return Some(Change { text, what: "every key as it ships".to_string(), keep_old: true });
                 }
                 About::AllMouse if yes => {
@@ -847,6 +1004,13 @@ impl Driver {
     }
 
     fn listen(&mut self, ui: &mut Ui, row: usize, now: u64, name: &dyn Fn(u16) -> String) {
+        if !ui.up(now) {
+            return;
+        }
+        if !self.can_edit(row) {
+            ui.needs_app(self.native_mismatch);
+            return;
+        }
         self.wait.start(row, now);
         let has = match self.keys.get(row).copied().flatten() {
             Some(k) => format!("It is on {} now.", name(k)),

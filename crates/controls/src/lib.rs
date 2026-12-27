@@ -54,8 +54,6 @@ mod fishing;
 #[cfg_attr(test, allow(dead_code))]
 mod pool;
 #[cfg_attr(test, allow(dead_code))]
-mod rekey;
-#[cfg_attr(test, allow(dead_code))]
 mod keymenu;
 #[cfg_attr(test, allow(dead_code))]
 mod rebind;
@@ -69,6 +67,8 @@ mod radiomenu;
 mod cable;
 #[cfg_attr(test, allow(dead_code))]
 mod arcade;
+#[cfg_attr(test, allow(dead_code))]
+mod plane;
 mod confine;
 mod device;
 mod interaction;
@@ -390,27 +390,9 @@ mod game {
         at: usize,
         keys: Vec<[u32; 3]>,
         pads: Vec<[u32; 3]>,
-        /// The action whose [native] key a hidden mapping's list goes with.
-        tied: Option<&'static str>,
     }
 
     impl OwnList {
-        /// Puts the list on other keys, in place: `sources[0]` in the first entry, the last of them
-        /// in every entry from its place on. The entries keep their third field and their number,
-        /// so the mapping's own state still fits. Returns whether anything changed.
-        /// SAFETY: as [`OwnList::write`].
-        unsafe fn rekey(&mut self, sources: &[u16], pad: bool) -> bool {
-            let keys = crate::rekey::rekeyed(&self.keys, sources);
-            if keys == self.keys {
-                return false;
-            }
-            self.keys = keys;
-            if !pad {
-                self.write(false);
-            }
-            true
-        }
-
         /// Writes one form into the list. SAFETY: `at` is a list the mod allocated (never freed),
         /// with room for exactly `keys.len()` entries.
         unsafe fn write(&self, pad: bool) {
@@ -433,7 +415,7 @@ mod game {
             Some(l) => l.pads.clone(),
             None => read(entries),
         };
-        let l = OwnList { at: list, keys, pads, tied: None };
+        let l = OwnList { at: list, keys, pads };
         if pad {
             l.write(true);
         }
@@ -690,6 +672,11 @@ mod game {
         pool_stick: crate::pool::Cue,
         pool_ms: u64,
         pool_watch_ms: u64,
+        /// plane.rs: the mouse is the plane's stick (`[mouse] plane_steer`, the look key not held);
+        /// the last tick.
+        plane: bool,
+        plane_stick: crate::plane::Steer,
+        plane_ms: u64,
         /// arcade.rs: which arcade shooting game is open, the mouse as its aim, the last
         /// tick, and until when a sighting of its actions keeps it open (the grace).
         arcade: bool,
@@ -1046,6 +1033,11 @@ mod game {
             // A short-lived read failure should retry the same file on the next check.
             self.cfg_stamp = stamp;
             let (mut cfg, notes) = Config::parse_for_host(&text, host::native::on());
+            // A different native setup must never reach the mapping replacement path mid-game.
+            if self.status_loads > 0 && !self.key_page.accepts_reload(&self.cfg, &cfg) {
+                self.log.line("CONFIG native bindings changed outside the game. Keeping the current configuration until restart.");
+                return;
+            }
             self.log.set_enabled(cfg.log || cfg.log_reads);
             for n in &notes {
                 let l = alloc::format!("CONFIG {INI} {n}");
@@ -1396,8 +1388,7 @@ mod game {
                         // A hidden mapping known by its binding goes to the native key of the
                         // action it belongs with (when that action has one), before the
                         // by-source rules below.
-                        let tied_to = HIDDEN_BY_BINDING.iter().find(|&&(b, _)| b == binding).map(|&(_, a)| a);
-                        let by_binding = tied_to.and_then(key_of);
+                        let by_binding = HIDDEN_BY_BINDING.iter().find(|&&(b, _)| b == binding).and_then(|&(_, a)| key_of(a));
                         let keypad = KEYPAD_BY_BINDING.iter().find(|&&(b, _)| b == binding).map(|&(_, vk)| vk);
                         let (tag, key) = if by_binding.is_some() {
                             ("DPADMAP", by_binding)
@@ -1418,12 +1409,6 @@ mod game {
                         } else {
                             ("LOOKUP", None)
                         };
-                        let tied = match tag {
-                            "DPADMAP" if by_binding.is_some() => tied_to,
-                            "WHEELMAP" => Some("OPEN_WHEEL_MENU"),
-                            "FOCUSMAP" => Some("SPECIAL_ABILITY"),
-                            _ => None,
-                        };
                         let mut what = String::from("left alone");
                         if let (Some(key), true) = (key, count <= 4 && srcs.len() == count) {
                             let alloc_fn: unsafe extern "system" fn(usize, usize) -> usize = core::mem::transmute(base + 0x04D9_C140);
@@ -1437,9 +1422,6 @@ mod game {
                                     ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(key), 0xF000, third]);
                                 }
                                 adopt(&mut k.own_lists, k.lists_pad, list, cur, entries, count);
-                                if let Some(l) = k.own_lists.last_mut() {
-                                    l.tied = tied;
-                                }
                                 ((m + 0x10) as *mut usize).write_unaligned(list);
                                 match k.lbmaps.iter().position(|&(mm, _, _)| mm == m) {
                                     Some(i) => k.lbmaps[i] = (m, list, k.lbmaps[i].2),
@@ -1707,58 +1689,6 @@ mod game {
                         let l = alloc::format!("KEYBIND keyboard device id {dev}: not registered yet, not attached (tried again each frame)");
                         k.log.line(&l);
                     }
-                }
-                // An action on another key now (the file was saved in mid-game): the mod's own lists
-                // change in place, as for the device in use, and the game files its input listeners
-                // again. The ATM's own swap below stays as it is.
-                let atm = atm_amount_targets(k.atm_amount_keys).map(|t| t.0);
-                let mut rekeyed: Vec<String> = Vec::new();
-                if !rebind_pending {
-                    for (&id, bound) in &mut k.keybound {
-                        let Some(&key) = want.get(&id) else { continue };
-                        let second = want_combo.get(&id).copied();
-                        if atm.contains(&id) || bound.1.is_empty() || (key == bound.0 && second.as_ref() == k.keycombo.get(&id)) {
-                            continue;
-                        }
-                        let sources = [key, second.unwrap_or(key)];
-                        for l in k.own_lists.iter_mut().filter(|l| bound.1.iter().any(|&(mine, _)| mine == l.at)) {
-                            l.rekey(&sources, k.lists_pad);
-                        }
-                        rekeyed.push(alloc::format!("{} {} -> {}", table_name(id), config::key_name(bound.0), config::key_name(key)));
-                        bound.0 = key;
-                        match second {
-                            Some(c) => k.keycombo.insert(id, c),
-                            None => k.keycombo.remove(&id),
-                        };
-                    }
-                    for (id, bound) in &mut k.axisbound {
-                        let Some(halves) = want_axis.get(id) else { continue };
-                        // The same halves in the same order: each entry only gets its other key.
-                        if bound.0 == *halves || bound.1.is_empty() || !bound.0.iter().map(|h| h.1).eq(halves.iter().map(|h| h.1)) {
-                            continue;
-                        }
-                        let sources: Vec<u16> = halves.iter().map(|h| h.0).collect();
-                        for l in k.own_lists.iter_mut().filter(|l| bound.1.iter().any(|&(mine, _)| mine == l.at)) {
-                            l.rekey(&sources, k.lists_pad);
-                        }
-                        rekeyed.push(alloc::format!("{} (axis)", table_name(*id)));
-                        bound.0 = halves.clone();
-                    }
-                    // The hidden mappings that go with an action follow its key.
-                    for l in &mut k.own_lists {
-                        let Some(name) = l.tied else { continue };
-                        let Some(&(_, key)) = k.cfg.keybind.iter().find(|(a, _)| a == name) else { continue };
-                        if l.rekey(&[key], k.lists_pad) {
-                            rekeyed.push(alloc::format!("{name}'s hidden mapping"));
-                        }
-                    }
-                }
-                if !rekeyed.is_empty() {
-                    changed = true;
-                    ((base_now + LISTENERS_STALE) as *mut u8).write(1);
-                    k.relisten = RELISTEN_FRAMES;
-                    let l = alloc::format!("KEYBIND changed in place: {}", rekeyed.join(", "));
-                    k.log.line(&l);
                 }
                 // Undo actions no longer wanted, or whose key changed.
                 let stale: Vec<usize> = k
@@ -2566,9 +2496,12 @@ mod game {
             k.pool_watch_ms = now;
         }
         let pool_told = pool_watch && now.saturating_sub(k.pool_watch_ms) >= POOL_WATCH_MS;
-        let pool_ball = pool_told && k.cfg.has_section("pool_ball") && crate::pool::placing(hooks::learn::read_within);
-        let pool_shot = pool_told && crate::pool::shot(hooks::learn::read_within);
-        let pool_cue = pool_told && crate::pool::adjusting(hooks::learn::read_within);
+        let (placing, pool_shot, pool_cue) = if pool_told {
+            crate::pool::modes(k.pool_ball, k.pool_shot, hooks::learn::read_within)
+        } else {
+            (false, false, false)
+        };
+        let pool_ball = placing && k.cfg.has_section("pool_ball");
         let pool_dt = now.saturating_sub(core::mem::replace(&mut k.pool_ms, now));
         if pool_ball != k.pool_ball {
             k.pool_ball = pool_ball;
@@ -3567,7 +3500,6 @@ mod game {
         camera::NO_COAST.store(k.cfg.mouse.no_coast && !pad_mode, Ordering::Relaxed);
         camera::BYPASS_ON.store(native, Ordering::Relaxed);
         camera::IN_VEHICLE.store(in_vehicle && !pad_mode, Ordering::Relaxed);
-        camera::AUTO_CENTER_MODE.store(k.cfg.mouse.vehicle_auto_center, Ordering::Relaxed);
         crate::worldmap::DRAG_INVERT.store(k.cfg.map_drag_invert, Ordering::Relaxed);
         let mut rec_mouse = (0, 0);
         let mut want_out = false;
@@ -3609,6 +3541,19 @@ mod game {
             (0, 0)
         };
         let pressure_down = k.pressure_toggle.step(pressure_key, pressure_live, now, pressure_dy);
+        // A plane with the mouse as its stick (plane.rs), unless the look key is held.
+        let plane = live && world && !photo && crate::plane::pilot(kind, state, interrupted)
+            && !phone_here && !wheel_now && !radio
+            && !menu_blocks_look && !pressure_down && !minigame && !arcade && !cable
+            && k.cfg.mouse.plane_steer && !k.cfg.plane_look_key.is_some_and(|l| held.contains(&l));
+        let plane_dt = now.saturating_sub(core::mem::replace(&mut k.plane_ms, now));
+        if plane != k.plane {
+            k.plane = plane;
+            k.plane_stick = Default::default();
+            k.log.line(if plane { "PLANE the mouse is the stick: up / down pitch, sideways the rudder" } else { "PLANE mouse steering suspended" });
+        }
+        // Steering a plane, the camera swings back behind it (the game's): the mouse doesn't move it.
+        camera::AUTO_CENTER_MODE.store(if plane { 0 } else { k.cfg.mouse.vehicle_auto_center }, Ordering::Relaxed);
         if pressure_down != k.pressure_held {
             k.pressure_held = pressure_down;
             let pct = crate::meter::reported_percent(k.throttle);
@@ -3754,6 +3699,19 @@ mod game {
                         *values.entry(id).or_insert(0.0) += v;
                     }
                 }
+            }
+            k.cam_pending = None;
+        } else if plane {
+            // Steering bypasses the camera paths that normally release the wheel.
+            if k.wheel_was_open {
+                hooks::set_right_stick(None);
+                k.wheel_was_open = false;
+            }
+            // A plane steered by the mouse (plane.rs): the camera stays behind it.
+            camera::NATIVE_ON.store(false, Ordering::Release);
+            let m = k.cfg.mouse;
+            for (id, v) in k.plane_stick.step(camera::take(), m.plane_sensitivity, m.vertical_sensitivity, plane_dt, m.invert_y) {
+                *values.entry(id).or_insert(0.0) += v;
             }
             k.cam_pending = None;
         } else if native && live && !wheel_now && !menu_blocks_look {
@@ -4785,6 +4743,9 @@ mod game {
                 pool_stick: Default::default(),
                 pool_ms: 0,
                 pool_watch_ms: 0,
+                plane: false,
+                plane_stick: Default::default(),
+                plane_ms: 0,
                 arcade: false,
                 arcade_game: None,
                 arcade_buttons: Default::default(),

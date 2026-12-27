@@ -55,13 +55,17 @@ Without a window: `truekeys --install <game folder>` (also `--uninstall`, `--sta
 
 ### Changing your keys
 
-**In the game:** open the pause menu and pick **Key Bindings**, the last row. Each function has a
-row with its key on the right. Click it (or press Accept) and press the new key or mouse button; Esc
-cancels. When another function has that key, the game asks whether to swap the two. The Mouse tab
-has the sensitivities. The game's own buttons for restoring one setting or all of them work there
-too (all: every key, or on the Mouse tab every mouse setting). Changes are written to `truekeys.ini`
-and count at once, `[native]` keys included. Restoring all keys or mouse settings saves the
-old file as `truekeys.ini.before-restore` first, then `truekeys.ini.before-<n>` on later resets.
+**In the game:** open the pause menu and pick **Key Bindings**, the last row. Keys marked **(App)**
+need the **Bindings** tab in the truekeys app with the game closed. For any other row, click it or
+press Accept, then press the new key or mouse button. Esc cancels. If the key is taken, you can
+confirm a swap. If that would move a native binding, the page names the conflict and lets you
+choose another key. The Mouse tab has the sensitivities. Changes take effect immediately.
+
+Use the game's Restore buttons for one setting or all of them. Restoring all keys keeps the
+original `[native]` section, including its comments. If the section is missing, repeated, or has
+different bindings from the defaults, close the game and use the app. A blocked reset saves nothing.
+Restoring all keys or mouse settings saves the old file as `truekeys.ini.before-restore` first,
+then `truekeys.ini.before-<n>` on later resets.
 The page can read older encodings. Save the file as UTF-8 before editing it in the game.
 
 **In the app:** the **Bindings** tab edits `truekeys.ini` for you. Pick a player state on the left
@@ -264,7 +268,7 @@ both programs are from this build. Normal manual editing still works with older 
 ### Controls and settings
 
 - **Bindings:** `truekeys.ini` next to the game. Saved changes apply within a second while the
-  game runs, except `[native]` lines: change those on the in-game page or with the game closed. The file documents its own
+  game runs, except `[native]` lines: change those with the game closed. The file documents its own
   format: besides plain actions a key can carry `tap:` / `tap(from-to):` (timed taps), `toggle:`
   (on until pressed again), `key:` (acts as another key), `layer:` (a section in front while it is
   held or toggled), `level:` (steps the trigger pressure) and `weapon:` (weapon slots).
@@ -323,6 +327,10 @@ both programs are from this build. Normal manual editing still works with older 
 - With a firearm in hand, tap the reload key (R by default) to reload. Hold it
   past the configured `hold_ms` threshold for a melee strike. A visible action
   prompt keeps its own timing. This only affects a shared reload and melee key.
+- **Aircraft** use W / S for throttle, A / D for the rudder and Num4 / Num6 for roll.
+  In planes, set `[mouse] plane_steer = on` for mouse pitch and rudder. Adjust
+  `plane_sensitivity` and `invert_y` as needed. Hold `[options] plane_look_key`
+  (middle mouse by default) to look around, then release to steer again.
 - **Minigames:** while a lockpick minigame is open (slim jim, hotwire) the mouse is the right
   stick and W A S D the left one; a `[minigame]` section goes in front for other keys. The snap gun
   has one stick, on the mouse: move it to find the direction the lock wants, left click pulls the

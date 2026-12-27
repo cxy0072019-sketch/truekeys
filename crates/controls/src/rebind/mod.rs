@@ -146,17 +146,23 @@ fn is_marked(doc: &Doc, b: &Bind, mark: &str) -> bool {
     }
 }
 
-fn place(doc: &Doc, row: usize) -> Place {
+/// The key shown on the page and whether moving it edits a [native] line.
+fn key_source(doc: &Doc, row: usize) -> (Option<u16>, bool) {
     let r = &ROWS[row];
-    let mut p = Place { key: r.native.split_whitespace().find_map(|a| doc.native_key(a)), ..Place::default() };
-    if p.key.is_none() {
-        p.key = marks(row)
-            .filter(|(_, m)| *m != "~" && !m.starts_with('!'))
-            .find_map(|(s, m)| doc.section(s).find(|(_, b)| is_marked(doc, b, m)).map(|(_, b)| b.key));
+    if let Some(key) = r.native.split_whitespace().find_map(|a| doc.native_key(a)) {
+        return (Some(key), true);
     }
-    if p.key.is_none() && !r.option.is_empty() {
-        p.key = doc.option(r.option).and_then(|o| o.2);
+    let mut key = marks(row)
+        .filter(|(_, m)| *m != "~" && !m.starts_with('!'))
+        .find_map(|(s, m)| doc.section(s).find(|(_, b)| is_marked(doc, b, m)).map(|(_, b)| b.key));
+    if key.is_none() && !r.option.is_empty() {
+        key = doc.option(r.option).and_then(|o| o.2);
     }
+    (key, false)
+}
+
+fn place(doc: &Doc, row: usize) -> Place {
+    let mut p = Place { key: key_source(doc, row).0, ..Place::default() };
     let Some(key) = p.key else { return p };
     for (section, mark) in marks(row) {
         let (dropped, mark) = mark.strip_prefix('!').map_or((false, mark), |m| (true, m));
@@ -174,7 +180,20 @@ fn place(doc: &Doc, row: usize) -> Place {
 /// Every function's key in `text` (None: it has none there).
 pub fn keys(text: &str) -> Vec<Option<u16>> {
     let doc = Doc::new(text);
-    (0..ROWS.len()).map(|r| place(&doc, r).key).collect()
+    (0..ROWS.len()).map(|r| key_source(&doc, r).0).collect()
+}
+
+/// A missing function gets its stock lines from `add`. A function already on a
+/// non-native line in a custom file keeps using that line.
+pub fn page_keys(text: &str, stock: &str) -> (Vec<Option<u16>>, Vec<bool>) {
+    let doc = Doc::new(text);
+    let mut from = None;
+    (0..ROWS.len()).map(|r| {
+        let (key, native) = key_source(&doc, r);
+        let adds_native = key.is_none() && !ROWS[r].native.is_empty()
+            && key_source(from.get_or_insert_with(|| Doc::new(stock)), r).1;
+        (key, native || adds_native)
+    }).unzip()
 }
 
 /// What picking a key for a function comes to.
@@ -419,18 +438,27 @@ fn add(text: &str, stock: &str, row: usize, to: u16, ending: &str) -> String {
 fn insert(text: &str, section: &str, line: &str) -> String {
     let lines = text.split_inclusive('\n');
     let mut current = "";
+    let mut header = 0;
     let mut after = None;
     for (n, raw) in lines.clone().enumerate() {
         let l = raw.split('#').next().unwrap_or("").trim();
         if let Some(h) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            header = n;
             current = h.split(':').next().unwrap_or("").trim();
         }
         if current == section && !l.is_empty() {
             after = Some(n);
         }
     }
+    // A new section after a final [native] would add a newline to it, even
+    // when the player just moved a mouse slider in an older file.
+    let before = (after.is_none() && current == "native").then_some(header);
     let mut new = String::with_capacity(text.len() + line.len() + 16);
     for (n, raw) in lines.enumerate() {
+        if before == Some(n) {
+            let ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+            new.push_str(&alloc::format!("[{section}]{ending}{line}{ending}"));
+        }
         new.push_str(raw);
         if after == Some(n) {
             if !raw.ends_with('\n') {
@@ -439,7 +467,7 @@ fn insert(text: &str, section: &str, line: &str) -> String {
             new.push_str(line);
         }
     }
-    if after.is_none() {
+    if after.is_none() && before.is_none() {
         new.push_str(&alloc::format!("\n[{section}]\n{line}"));
     }
     new

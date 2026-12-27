@@ -191,10 +191,11 @@ fn a_tab_never_has_more_rows_than_the_game_can_hold() {
 fn a_question_goes_away_with_a_click_and_the_menu_behind_hears_nothing() {
     for yes in [true, false] {
         let mut p = Pc::stock();
-        let (phone, ping) = (row(0, "Phone"), row(0, "Ping"));
-        let was = p.key(phone);
-        p.accept(phone);
-        p.press(code("B"));
+        let (first, second) = (row(1, "Unarmed"), row(1, "Melee Weapon"));
+        let other = p.key(second);
+        let was = p.key(first);
+        p.accept(first);
+        p.press(code(&other));
         p.settle();
         assert_eq!(p.alert.as_ref().map(|a| a.yes), Some("Swap"));
         assert!(!p.d.capturing(p.now), "the alert hears the keys");
@@ -211,10 +212,10 @@ fn a_question_goes_away_with_a_click_and_the_menu_behind_hears_nothing() {
         p.settle();
         assert!(!p.d.capturing(p.now));
         assert!(p.alert.is_none());
-        assert_eq!(p.key(phone) == "B", yes);
-        assert_eq!(p.key(ping) == was, yes);
+        assert_eq!(p.key(first) == other, yes);
+        assert_eq!(p.key(second) == was, yes);
         // And it all works again.
-        p.accept(phone);
+        p.accept(first);
         assert!(p.alert.is_some());
     }
 }
@@ -222,8 +223,8 @@ fn a_question_goes_away_with_a_click_and_the_menu_behind_hears_nothing() {
 #[test]
 fn a_key_that_never_goes_up_doesnt_keep_the_game_deaf() {
     let mut p = Pc::stock();
-    p.accept(row(0, "Phone"));
-    p.press(code("B"));
+    p.accept(row(1, "Unarmed"));
+    p.press(code(&p.key(row(1, "Melee Weapon"))));
     p.settle();
     p.down = vec![code("LCtrl")];
     p.answer(false);
@@ -298,17 +299,17 @@ fn keys_are_named_as_on_the_keyboard() {
 #[test]
 fn a_free_key_is_taken_at_once() {
     let mut p = Pc::stock();
-    let jump = row(0, "Jump / Climb");
-    p.accept(jump);
+    let forward = row(0, "Move Forward");
+    p.accept(forward);
     let a = p.alert.clone().expect("asked for a key");
     assert_eq!((a.title, a.yes, a.no), ("Press the key you want", "", ""));
-    assert!(a.body.contains("Jump") && a.body.contains("Esc"), "{}", a.body);
-    assert_eq!(p.key(jump), "Press a key");
+    assert!(a.body.contains("Move Forward") && a.body.contains("Esc"), "{}", a.body);
+    assert_eq!(p.key(forward), "Press a key");
     assert!(p.d.capturing(p.now));
     p.press(code("F8"));
     assert_eq!(p.alert, None);
-    assert_eq!(p.key(jump), "F8");
-    assert!(p.labels().changed[jump]);
+    assert_eq!(p.key(forward), "F8");
+    assert!(p.labels().changed[forward]);
     assert_eq!((p.writes, p.seen.len()), (1, 1));
     // The game gets its keys back a moment later.
     assert!(p.d.capturing(p.now));
@@ -320,9 +321,7 @@ fn a_free_key_is_taken_at_once() {
 fn a_swap_is_asked_first() {
     let mut p = Pc::stock();
     let was = p.file.clone();
-    // Two functions that only have each other in the way.
-    let two = |&(a, b): &(usize, usize)| p.d.keys[b].is_some_and(|k| matches!(rebind::plan(&p.file, &p.d.stock_keys, a, k), Plan::Move(m) if m.len() == 2));
-    let (one, other) = (0..ROWS.len()).flat_map(|a| (0..ROWS.len()).map(move |b| (a, b))).find(two).unwrap();
+    let (one, other) = (row(1, "Unarmed"), row(1, "Melee Weapon"));
     let (old, theirs, k) = (p.key(one), p.key(other), p.d.keys[other].unwrap());
     for yes in [false, true] {
         p.accept(one);
@@ -366,8 +365,8 @@ fn a_question_fits() {
 #[test]
 fn a_key_that_cant_be_had_says_why() {
     let mut p = Pc::stock();
-    let jump = row(0, "Jump / Climb");
-    p.accept(jump);
+    let forward = row(0, "Move Forward");
+    p.accept(forward);
     p.wheel = 1;
     p.run(1);
     p.run(3);
@@ -378,32 +377,33 @@ fn a_key_that_cant_be_had_says_why() {
     p.answer(true);
     assert_eq!(p.alert.as_ref().unwrap().title, "Press the key you want", "and asks again");
     p.press(code("F8"));
-    assert_eq!(p.key(jump), "F8");
+    assert_eq!(p.key(forward), "F8");
+    assert_eq!(p.writes, 1);
 }
 
 #[test]
 fn esc_and_time_change_nothing() {
     let mut p = Pc::stock();
-    let (jump, was) = (row(0, "Jump / Climb"), p.file.clone());
-    p.accept(jump);
+    let (forward, was) = (row(0, "Move Forward"), p.file.clone());
+    p.accept(forward);
     p.press(ESC);
     assert_eq!(p.alert, None);
     assert!(p.d.capturing(p.now), "the menu must not see the Esc");
     p.settle();
-    p.accept(jump);
+    p.accept(forward);
     assert!(p.alert.is_some());
     p.run(1_000);
     assert_eq!(p.alert, None, "given up");
     assert!(!p.d.capturing(p.now));
     assert_eq!((&p.file, p.writes), (&was, 0));
-    assert_ne!(p.key(jump), "Press a key");
+    assert_ne!(p.key(forward), "Press a key");
 }
 
 #[test]
 fn the_key_that_opened_it_is_not_the_answer() {
     let mut p = Pc::stock();
-    let jump = row(0, "Jump / Climb");
-    p.focus = Some(jump);
+    let forward = row(0, "Move Forward");
+    p.focus = Some(forward);
     p.accept = true;
     p.down = vec![code("Enter")];
     p.run(20);
@@ -412,7 +412,7 @@ fn the_key_that_opened_it_is_not_the_answer() {
     p.down.clear();
     p.run(3);
     p.press(code("F8"));
-    assert_eq!(p.key(jump), "F8");
+    assert_eq!(p.key(forward), "F8");
 }
 
 #[test]
@@ -441,10 +441,10 @@ fn a_focus_change_is_not_a_key_release() {
     for key in ["F8", "LAlt"] {
         let mut p = Pc::stock();
         let jump = row(0, "Jump / Climb");
-        p.accept(jump);
+        p.ui.want(Do::Listen(jump));
         p.down = vec![code(key)];
-        p.run(1);
         p.ui.lost_focus();
+        p.run(1);
         p.down.clear();
         p.run(1);
         assert!(p.alert.is_none(), "no swap on Alt+Tab");
@@ -452,22 +452,39 @@ fn a_focus_change_is_not_a_key_release() {
         p.settle();
         assert!(!p.d.capturing(p.now));
         p.accept(jump);
+        // An intentional edit after returning must respect the native guard.
+        expect_closed(&p, STOCK);
+        assert!(!p.d.capturing(p.now));
+        let mut p = Pc::stock();
+        let forward = row(0, "Move Forward");
+        p.accept(forward);
+        p.down = vec![code(key)];
+        p.run(1);
+        p.ui.lost_focus();
+        p.down.clear();
+        p.run(1);
+        assert!(p.alert.is_none());
+        assert_eq!(p.writes, 0);
+        p.settle();
+        assert!(!p.d.capturing(p.now));
+        p.accept(forward);
         p.press(code("F8"));
-        assert_eq!(p.key(jump), "F8");
+        assert_eq!(p.key(forward), "F8");
+        assert_eq!(p.writes, 1);
     }
 }
 
 #[test]
 fn a_queued_listen_cannot_take_a_key_from_an_overlay_or_a_closed_page() {
     let mut p = Pc::stock();
-    let jump = row(0, "Jump / Climb");
-    p.ui.want(Do::Listen(jump));
+    let forward = row(0, "Move Forward");
+    p.ui.want(Do::Listen(forward));
     p.ui.lost_focus();
     p.run(2);
     p.press(code("F8"));
     assert_eq!(p.writes, 0);
     p.settle();
-    p.accept(jump);
+    p.accept(forward);
     assert!(p.d.capturing(p.now));
     p.open = false;
     p.run(20);
@@ -479,12 +496,12 @@ fn a_queued_listen_cannot_take_a_key_from_an_overlay_or_a_closed_page() {
 #[test]
 fn leaving_the_page_ends_the_question() {
     let mut p = Pc::stock();
-    p.accept(row(0, "Jump / Climb"));
+    p.accept(row(0, "Move Forward"));
     p.open = false;
     p.run(120);
     assert!(!p.d.capturing(p.now), "the game would have no keys");
     // A press elsewhere in the game's menus is nothing to the page.
-    p.accept(row(0, "Jump / Climb"));
+    p.accept(row(0, "Move Forward"));
     p.open = true;
     p.ui.opened(&mut Screen(&mut p.alert, &mut p.seen, false));
     p.run(5);
@@ -494,16 +511,16 @@ fn leaving_the_page_ends_the_question() {
 #[test]
 fn restoring_one_and_all() {
     let mut p = Pc::stock();
-    let (jump, stock) = (row(0, "Jump / Climb"), p.labels());
+    let (forward, stock) = (row(0, "Move Forward"), p.labels());
     assert!(!stock.changed.iter().any(|&c| c), "the stock file is all defaults");
-    p.accept(jump);
+    p.accept(forward);
     p.press(code("F8"));
     p.settle();
-    p.ui.want(Do::Restore(jump));
+    p.ui.want(Do::Restore(forward));
     p.run(3);
     assert_eq!(p.labels(), stock);
     // Several, and a mouse setting.
-    for (r, k) in [("Jump / Climb", "F8"), ("Sprint", "F9")] {
+    for (r, k) in [("Move Forward", "F8"), ("Move Left", "F9")] {
         p.accept(row(0, r));
         p.press(code(k));
         p.settle();
@@ -513,7 +530,7 @@ fn restoring_one_and_all() {
     p.ui.restore_all(false);
     p.run(3);
     p.answer(false);
-    assert_eq!(p.key(jump), "F8");
+    assert_eq!(p.key(forward), "F8");
     p.settle();
     p.ui.restore_all(false);
     p.run(3);
@@ -617,8 +634,8 @@ fn every_percentage_reads_back() {
 fn a_file_that_cant_be_written_is_said() {
     let mut p = Pc::stock();
     p.writable = false;
-    let (jump, was) = (row(0, "Jump / Climb"), p.labels());
-    p.accept(jump);
+    let (forward, was) = (row(0, "Move Forward"), p.labels());
+    p.accept(forward);
     p.press(code("F8"));
     let a = p.alert.clone().unwrap();
     assert_eq!((a.title, a.yes), ("Nothing was changed", "OK"));
@@ -631,16 +648,16 @@ fn a_file_that_cant_be_written_is_said() {
 fn without_alerts_the_row_still_works() {
     let mut p = Pc::stock();
     p.no_alerts = true;
-    let jump = row(0, "Jump / Climb");
-    p.accept(jump);
-    assert_eq!(p.key(jump), "Press a key");
+    let forward = row(0, "Move Forward");
+    p.accept(forward);
+    assert_eq!(p.key(forward), "Press a key");
     p.press(code("F8"));
-    assert_eq!(p.key(jump), "F8");
+    assert_eq!(p.key(forward), "F8");
     p.settle();
     // A question that can't be asked is a no.
     p.ui.restore_all(false);
     p.run(5);
-    assert_eq!(p.key(jump), "F8");
+    assert_eq!(p.key(forward), "F8");
 }
 
 #[test]
@@ -753,10 +770,238 @@ fn a_binding_written_here_keeps_a_pending_slider() {
     let mut p = Pc::stock();
     p.ui.want(Do::Set(set("sensitivity"), 170));
     p.run(1);
-    p.accept(row(0, "Jump / Climb"));
+    p.accept(row(0, "Move Forward"));
     p.press(code("F8"));
     p.settle();
     assert_eq!(p.writes, 2);
-    assert_eq!(p.key(row(0, "Jump / Climb")), "F8");
+    assert_eq!(p.key(row(0, "Move Forward")), "F8");
     assert_eq!(Config::parse(&p.file).0.mouse.sensitivity, 1.7);
+}
+
+fn expect_closed(p: &Pc, original: &str) {
+    assert_eq!(p.writes, 0);
+    assert_eq!(p.file, original);
+    let a = p.alert.as_ref().expect("explain why the edit needs the app");
+    assert_eq!(a.about, About::Told);
+    assert!(a.body.contains("Close the game") && a.body.contains("Bindings") && a.body.contains("truekeys"));
+}
+
+#[test]
+fn a_native_row_explains_the_limit_before_listening() {
+    let jump = row(0, "Jump / Climb");
+    let mut p = Pc::stock();
+    p.accept(jump);
+    expect_closed(&p, STOCK);
+    assert!(!p.d.capturing(p.now));
+    assert_eq!(p.key(jump), "Space (App)");
+    assert_eq!(p.seen.len(), 1);
+}
+
+#[test]
+fn a_native_reset_is_refused_before_confirmation() {
+    let other = STOCK.replacen("Space = JUMP", "F9 = JUMP", 1);
+    let mut p = Pc::new(&other, US);
+    assert!(!p.labels().changed[row(0, "Jump / Climb")]);
+    p.ui.restore_all(false);
+    p.run(3);
+    expect_closed(&p, &other);
+    assert_eq!(p.seen.len(), 1);
+}
+
+#[test]
+fn a_reset_keeps_the_players_native_comments_and_line_endings() {
+    let forward = row(0, "Move Forward");
+    let plain = STOCK.replace("\r\n", "\n");
+    let annotated = plain.replacen("Space = JUMP\n", "# My key\n\nSpace = JUMP\n", 1);
+    let styled = annotated.replacen("\n[native]\n", "\n [native] # my keys\n", 1)
+        .replacen("Space = JUMP\n", "  Space  =  JUMP  # keep this\n", 1);
+    let windows = format!("\u{feff}{}", styled.replace('\n', "\r\n"));
+    for original in [&annotated, &windows] {
+        let moved = rebind::apply(original, STOCK, &[(forward, code("F8"))]);
+        let mut p = Pc::new(&moved, US);
+        p.ui.restore_all(false);
+        p.run(3);
+        assert_eq!(p.alert.as_ref().unwrap().about, About::AllKeys);
+        p.answer(true);
+        assert_eq!(p.writes, 1);
+        assert!(p.file == *original, "a reset changed more than the walking key");
+    }
+}
+
+#[test]
+fn a_reset_cannot_fold_two_native_sections_together() {
+    let split = STOCK.replacen("Space = JUMP", "[native]\nSpace = JUMP", 1);
+    assert!(same_native(&Config::parse(&split).0, &Config::parse(STOCK).0));
+    let mut p = Pc::new(&split, US);
+    p.ui.restore_all(false);
+    p.run(3);
+    expect_closed(&p, &split);
+    p.answer(true);
+    p.ui.answers.push((About::AllKeys, true));
+    p.run(3);
+    expect_closed(&p, &split);
+}
+
+#[test]
+fn adding_mouse_settings_keeps_a_final_native_section_intact() {
+    for end in ["", "\n", "\r\n"] {
+        let native = format!("[native]\r\nSpace = JUMP{end}");
+        let mut p = Pc::new(&native, US);
+        p.ui.want(Do::Set(set("sensitivity"), 170));
+        p.settle();
+        assert_eq!(p.writes, 1);
+        assert!(p.file.ends_with(&native));
+        assert_eq!(Config::parse(&p.file).0.mouse.sensitivity, 1.7);
+    }
+}
+
+#[test]
+fn a_reset_cannot_join_a_final_native_line_to_the_next_header() {
+    let section = &STOCK[one_native_section(STOCK).unwrap()];
+    let actions = section.lines().map(|line| line.split('#').next().unwrap().trim())
+        .filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
+    for tail in ["", "\n# last comment"] {
+        let file = format!("{actions}{tail}");
+        let mut p = Pc::new(&file, US);
+        assert!(same_native(&Config::parse(section).0, &Config::parse(&file).0));
+        p.ui.restore_all(false);
+        p.run(3);
+        expect_closed(&p, &file);
+        p.answer(true);
+        p.ui.answers.push((About::AllKeys, true));
+        p.run(3);
+        expect_closed(&p, &file);
+        assert!(p.d.restored_keys().is_none(), "never join a section header to {tail:?}");
+    }
+}
+
+#[test]
+fn the_player_file_alone_decides_whether_a_reset_has_a_bom() {
+    let plain = STOCK.trim_start_matches('\u{feff}');
+    let marked = format!("\u{feff}{plain}");
+    for file in [plain, marked.as_str()] {
+        let mut p = Pc::new(file, US);
+        p.d.stock = marked.clone();
+        let reset = p.d.restored_keys().unwrap();
+        assert_eq!(reset.matches('\u{feff}').count(), usize::from(file.starts_with('\u{feff}')));
+    }
+}
+
+#[test]
+fn a_live_row_can_retry_after_a_native_swap_conflict() {
+    let forward = row(0, "Move Forward");
+    let mut p = Pc::stock();
+    p.accept(forward);
+    p.press(code("S"));
+    let a = p.alert.as_ref().unwrap();
+    assert_eq!(a.about, About::Taken(forward));
+    assert!(a.body.contains("Bindings") && a.body.contains("truekeys"));
+    assert_eq!(p.writes, 0);
+    p.answer(true);
+    p.press(code("F8"));
+    assert_eq!(p.writes, 1);
+    assert_eq!(p.key(forward), "F8");
+    assert_eq!(Config::parse(&p.file).0.keybind, Config::parse(STOCK).0.keybind);
+}
+
+#[test]
+fn a_custom_row_uses_its_own_source_or_the_stock_lines_it_would_add() {
+    let attack = row(1, "Attack / Shoot");
+    let jump = row(0, "Jump / Climb");
+    let mut p = Pc::new("[melee]\nMouse1 = key:F23\n", US);
+    assert_eq!(p.key(jump), "Not set (App)");
+    assert_eq!(p.key(attack), "Left Mouse Button");
+    p.accept(attack);
+    p.press(code("F8"));
+    assert_eq!(p.key(attack), "F8");
+    assert!(p.labels().changed[attack]);
+    p.ui.want(Do::Restore(attack));
+    p.settle();
+    assert_eq!(p.key(attack), "Left Mouse Button");
+    assert_eq!(p.writes, 2);
+    assert!(!p.file.contains("[native]"));
+}
+
+#[test]
+fn native_rows_never_capture_a_key_or_prevent_later_edits() {
+    for (which, key) in [("Jump / Climb", "F8"), ("Phone", "B")] {
+        let mut p = Pc::stock();
+        let before = p.labels();
+        p.accept(row(0, which));
+        assert!(!p.d.capturing(p.now));
+        p.press(code(key));
+        expect_closed(&p, STOCK);
+        assert_eq!(p.labels(), before);
+        p.answer(true);
+        p.settle();
+        assert!(!p.d.capturing(p.now));
+        // A refusal does not leave the editor stuck.
+        p.accept(row(0, "Move Forward"));
+        p.press(code("F8"));
+        assert_eq!(p.writes, 1);
+        assert_eq!(p.key(row(0, "Move Forward")), "F8");
+        assert_eq!(Config::parse(&p.file).0.keybind, Config::parse(STOCK).0.keybind);
+    }
+}
+
+#[test]
+fn native_restore_cannot_commit_just_the_walk_or_the_mouse_part() {
+    let other = STOCK.replacen("Space = JUMP", "F9 = JUMP", 1);
+    let mixed = rebind::with_mouse(&other, "sensitivity", "1.7");
+    let mut p = Pc::new(&mixed, US);
+    p.ui.want(Do::Restore(row(0, "Jump / Climb")));
+    p.run(3);
+    expect_closed(&p, &mixed);
+    for (text, letters) in [(&mixed[..], US), (STOCK, AZERTY), ("[foot]\nW = MOVE_UD*-1\n", US)] {
+        let mut p = Pc::new(text, letters);
+        p.ui.restore_all(false);
+        p.run(3);
+        expect_closed(&p, text);
+        p.answer(true);
+        p.settle();
+        p.ui.want(Do::Set(set("sensitivity"), 180));
+        p.settle();
+        assert_eq!(p.writes, 1);
+        assert_eq!(Config::parse(&p.file).0.keybind, Config::parse(text).0.keybind);
+    }
+}
+
+#[test]
+fn an_options_keybind_can_hide_a_native_edit_from_the_effective_bindings() {
+    let text = format!("{STOCK}\n[options]\nkeybind = JUMP:Space\n");
+    let mut p = Pc::new(&text, US);
+    // Even an already confirmed edit must still pass the final file check.
+    let jump = row(0, "Jump / Climb");
+    p.ui.answers.push((About::Swap(vec![(jump, code("F8"))]), true));
+    p.run(3);
+    expect_closed(&p, &text);
+    assert_eq!(p.key(jump), "Space (App)");
+}
+
+#[test]
+fn an_external_native_change_keeps_the_active_file_until_reverted() {
+    let current = Config::parse(STOCK).0;
+    let mut p = Pc::stock();
+    p.ui.want(Do::Set(set("sensitivity"), 170));
+    p.run(1);
+    for other in ["\n[native]\nF7 = JUMP\n", "\n[options]\nkeybind = JUMP:F7\n"] {
+        let next = Config::parse(&format!("{STOCK}{other}")).0;
+        assert!(!p.d.accepts_reload(&current, &next));
+    }
+    p.settle();
+    expect_closed(&p, STOCK);
+    assert_eq!(p.alert.as_ref().unwrap().title, "Bindings changed on disk");
+    p.answer(true);
+    p.settle();
+    p.ui.want(Do::Set(set("sensitivity"), 180));
+    p.settle();
+    expect_closed(&p, STOCK);
+    p.answer(true);
+    p.settle();
+    assert!(p.d.accepts_reload(&current, &current));
+    p.load();
+    p.ui.want(Do::Set(set("sensitivity"), 190));
+    p.settle();
+    assert_eq!(p.writes, 1);
+    assert_eq!(Config::parse(&p.file).0.mouse.sensitivity, 1.9);
 }
