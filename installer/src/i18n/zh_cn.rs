@@ -1,6 +1,8 @@
 // Display-only messages. English is the source/fallback; unknown strings are never rewritten.
 pub(super) fn text(en: &str) -> &str {
     match en {
+        "missing active section" => "找不到当前配置段",
+        "No unused function key is available for a safe swap; neither binding was changed." => "没有空闲功能键可供安全交换。原有两个键位均未更改。",
         " It is set up for PengVIn and VODKA too." => "同时已设为兼容 PengVIn 和 VODKA。",
         " It is set up for PengVIn too." => "已设为兼容 PengVIn。",
         " It is set up for VODKA too." => "已设为兼容 VODKA。",
@@ -387,6 +389,8 @@ pub(super) fn text(en: &str) -> &str {
 
 // Format strings are literals, so rustc checks both languages with the same argument types.
 macro_rules! zh_format {
+    ("couldn't read truekeys.ini first ({e}); nothing was written") => { "无法读取现有 truekeys.ini（{e}），未写入任何内容" };
+    ("Couldn't read the backup ({e}).") => { "无法读取备份（{e}）。" };
     ("{aliases} alias{} still point at {from}, which keeps other actions") => { "{aliases} 处别名仍指向 {from}，该按键仍有其他动作{:.0}" };
     ("{count} alias{} of {from} now point at {to}") => { "{count} 处 {from} 的别名现在指向 {to}{:.0}" };
     ("{n} native key change{} from \"{}\" will be written when the game closes (changing them mid-game can crash it).") => { "来自“{1}”的 {n} 项原生键位更改将在游戏关闭后写入（运行中修改可能导致崩溃）。{0:.0}" };

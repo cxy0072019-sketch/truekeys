@@ -47,11 +47,15 @@ mod pool;
 #[cfg_attr(test, allow(dead_code))]
 mod scope;
 #[cfg_attr(test, allow(dead_code))]
+mod grate;
+#[cfg_attr(test, allow(dead_code))]
 mod radiomenu;
 #[cfg_attr(test, allow(dead_code))]
 mod cable;
 mod confine;
 mod device;
+mod interaction;
+mod prompt_widgets;
 mod native_host;
 mod phone_call;
 #[cfg(not(test))]
@@ -331,6 +335,11 @@ mod game {
     /// A key or mouse-button event put into the game's own input queue (0x041C94D0): source =
     /// the key code (keyboard category), on the keyboard device's id.
     unsafe fn push_key(base: usize, dev: u8, code: u16, down: bool) {
+        push_value(base, dev, code, if down { 1.0 } else { 0.0 });
+    }
+
+    unsafe fn push_value(base: usize, dev: u8, code: u16, value: f32) {
+        let down = value != 0.0;
         #[repr(C)]
         struct RawEvent {
             packed: u32,
@@ -338,7 +347,7 @@ mod game {
             zero: u32,
             value: f32,
         }
-        let ev = RawEvent { packed: (u32::from(code) << 8) | u32::from(dev), flags: if down { 7 } else { 11 }, zero: 0, value: if down { 1.0 } else { 0.0 } };
+        let ev = RawEvent { packed: (u32::from(code) << 8) | u32::from(dev), flags: if down { 7 } else { 11 }, zero: 0, value };
         let push: unsafe extern "system" fn(usize, *const RawEvent) = core::mem::transmute(base + 0x041C_94D0);
         push(base + 0x0AB7_7B90, &ev);
     }
@@ -421,6 +430,7 @@ mod game {
         mg_ptr: (f32, f32),
         /// The keyboard device's id (0xFF: not attached).
         kb_dev: u8,
+        grate: crate::grate::Grate,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
@@ -551,6 +561,7 @@ mod game {
         hand_raw: Option<Option<(u64, u64)>>,
         hand_dumped: Vec<(u64, u64)>,
         melee: bool,
+        interaction_presses: crate::interaction::Presses,
         pool_shot: bool,
         pool_cue: bool,
         pool_stick: crate::pool::Cue,
@@ -600,8 +611,10 @@ mod game {
         menu_on: bool,
         menu_dumps: u32,
         phone_on: bool,
-        /// The phone shows and no call is on: the mouse is the phone's.
+        /// The phone shows and no call is on: clicks and wheel use `[menu]`.
         phone_browsed: bool,
+        /// Relative mouse-movement navigation was active on the previous tick.
+        phone_nav_was: bool,
         phone_call: crate::phone_call::PhoneCall,
         phone_call_on: bool,
         /// Mouse buttons (left, right) still down from browsing the phone.
@@ -902,7 +915,10 @@ mod game {
             self.status = status_text(self.status_loads, &notes);
             self.write_status();
             self.keys = cfg.keys();
+            self.grate.available = crate::grate::available(&cfg, &self.keys);
             self.tap_hold.clear();
+            self.interaction_presses.reload(&cfg);
+            runtime::INTERACTIONS.configure(&cfg, &self.hashes);
             self.map_pan_keys = cfg.map_pan_keys();
             self.shop_prev_key = cfg.shop_prev_tab_key();
             self.atm_amount_keys = cfg.atm_amount_keys();
@@ -1357,6 +1373,13 @@ mod game {
                     }
                 }
             }
+            // A single signed native source, bound with the other keys up front.
+            // Replacing a list while cutting can invalidate the mission's listeners.
+            let cut = crate::grate::MOVE;
+            let use_spare = k.grate.available && !want.is_empty() && !want.contains_key(&cut) && !want_axis.contains_key(&cut);
+            if use_spare {
+                want.insert(cut, crate::grate::SOURCE);
+            }
             // Not while the game has a full rebind pending (it would replace the mappings).
             // SAFETY: a flag byte in the mapped image.
             let rebind_pending = unsafe { ((base_now + MAPPER + 0x2788) as *const u8).read_volatile() } != 0;
@@ -1560,6 +1583,9 @@ mod game {
                         }
                     }
                 }
+                k.grate.mapped = use_spare && !rebind_pending && !k.lists_pad
+                    && k.kb_dev < 32 && mapper_has_device(base_now + MAPPER, k.kb_dev)
+                    && k.keybound.get(&cut).is_some_and(|(key, lists)| *key == crate::grate::SOURCE && !lists.is_empty());
                 // Once per load: every action's bindings as the game set them up (the game's own
                 // lists, not the mod's), to truekeys-bindings-dump.tsv: id, name, then per mapping
                 // `kind:binding=source[+second][/third] ...` (kind = the descriptor's vtable RVA).
@@ -1957,6 +1983,11 @@ mod game {
         // SAFETY: the supported image is mapped at `base`; plain reads of the game's player data.
         let (own_pad, in_vehicle, driver, kind) = unsafe { play_state(base) };
         let state = state_name(&k.cfg, own_pad, in_vehicle, driver, kind);
+        let watch_interactions = state == "foot" && !pad_mode && focus.is_some();
+        runtime::WATCH_INTERACTIONS.store(watch_interactions, Ordering::Relaxed);
+        if !watch_interactions {
+            runtime::INTERACTIONS.clear();
+        }
         // The trigger pressure note, once per load into the world.
         // SAFETY: as above.
         let world = unsafe { !((base + LOCAL_PLAYER) as *const *const u8).read().is_null() };
@@ -2210,7 +2241,7 @@ mod game {
         }
         let phone_sensitivity = k.cfg.mouse.phone_navigation_sensitivity;
         let phone_was = k.phone_browsed;
-        if phone_sensitivity == 0.0 || focus.is_none() || !own_pad || minigame {
+        if focus.is_none() || !own_pad || minigame || pad_mode {
             k.phone_on = false;
             k.phone_scan_at = 0;
         } else if now >= k.phone_scan_at {
@@ -2224,15 +2255,30 @@ mod game {
             k.phone_call_on = call;
             k.log.line(if call { "PHONE in a call: the mouse is the camera's" } else { "PHONE call over" });
         }
-        let phone_here = k.phone_on && !call;
+        let phone_mode = crate::phone_navigation::PhoneMode::from_state(k.phone_on, call, phone_sensitivity);
+        let phone_here = phone_mode.browsed;
+        let phone_nav = phone_mode.motion_nav;
+        if phone_here != k.phone_browsed {
+            k.log.line(if phone_here {
+                "PHONE open: clicks and wheel use [menu]"
+            } else {
+                "PHONE closed"
+            });
+        }
         k.phone_browsed = phone_here;
         // A click that started the call (or put the phone away) is no attack: its button counts
-        // again once let go.
+        // again once let go. Leftover scroll notches from browsing the phone don't switch weapons.
         for (down, code) in k.phone_buttons.iter_mut().zip([0x01, 0x02]) {
             *down = held.contains(&code) && (phone_here || *down);
             if *down && !phone_here {
                 held.retain(|&c| c != code);
             }
+        }
+        if phone_was && !phone_here {
+            held.retain(|&code| !matches!(code, config::WHEEL_UP | config::WHEEL_DOWN));
+            k.wheel_queue = 0;
+            k.wheel_until = [0; 2];
+            k.wheel_next = 0;
         }
         let shop_ready = focus.is_some() && matches!(state, "foot" | "car") && !minigame && !phone_here;
         let prev_tab = k.shop_prev_key;
@@ -2288,19 +2334,20 @@ mod game {
             k.phone_accept_until = now + k.cfg.tap_ms;
         }
         k.phone_click_down = phone_click;
-        let phone_motion = if phone_here {
+        let phone_motion = if phone_nav {
             camera::NATIVE_ON.store(false, Ordering::Release);
             Some(camera::take())
         } else {
-            if phone_was {
+            if k.phone_nav_was {
                 k.phone_navigation = Default::default();
                 let _ = camera::take();
             }
             None
         };
+        k.phone_nav_was = phone_nav;
         let phone_nav_key = phone_motion.and_then(|(dx, dy)| {
             let other_input = held.iter().any(|&code| matches!(code,
-                0x01 | 0x02 | 0x0D | 0x25..=0x28 | 0xA2 | config::WHEEL_UP | config::WHEEL_DOWN));
+                0x01 | 0x02 | 0x0D | 0x20 | 0x25..=0x28 | 0xA2 | config::WHEEL_UP | config::WHEEL_DOWN));
             k.phone_navigation.update(now, dx, dy, phone_sensitivity, !phone_was || other_input)
         });
         let phone_menu = phone_here.then(|| k.cfg.chain("menu", false));
@@ -2550,12 +2597,25 @@ mod game {
             k.scope_zoom = Default::default();
         }
         k.scope_zooming = zooming;
+        if watch_interactions {
+            let pressed = held.iter().any(|c| !k.down.get(c).copied().unwrap_or(false));
+            runtime::refresh_interaction_widgets(now, pressed || k.interaction_presses.awaiting_release());
+        }
         for &code in &held {
             if phone_here && phone_mouse(code) {
                 continue;
             }
-            let Some(targets) = k.cfg.lookup(&chain, code) else { continue };
             let pressed = !k.down.get(&code).copied().unwrap_or(false);
+            if pressed && watch_interactions {
+                if let Some(label) = k.interaction_presses.press(&k.cfg, &chain, &runtime::INTERACTIONS, code, now) {
+                    if k.interaction_presses.awaiting_release_for(code) {
+                        host::log::line(format_args!("truekeys: {label} prompt, melee only on short release"));
+                    } else {
+                        host::log::line(format_args!("truekeys: {label} prompt, guarding against extra melee until release"));
+                    }
+                }
+            }
+            let Some(targets) = k.interaction_presses.lookup(&k.cfg, &chain, code) else { continue };
             if pressed {
                 new_presses.push((code, targets.to_vec()));
                 if targets.iter().any(|t| t.toggle) {
@@ -2605,6 +2665,15 @@ mod game {
                 }
             }
         }
+        // The native key has been down from the start, so the game times Drop
+        // itself. Only a quick release may add the configured kick alias.
+        let drop_chain = (watch_interactions && !phone_here && !wheel_key && !minigame)
+            .then_some(chain.as_slice());
+        if let Some(alias) = k.interaction_presses.finish_frame(&k.cfg, drop_chain,
+            &runtime::INTERACTIONS, &held, now) {
+            k.key_taps.push((alias, now, now + k.cfg.tap_ms));
+            host::log::line(format_args!("truekeys: hold prompt, short release, sending melee tap"));
+        }
         let tap_hold_held: Vec<u16> = held.iter().copied().filter(|&c| !(phone_here && phone_mouse(c))).collect();
         let tap_hold_step = k.tap_hold.step(
             now,
@@ -2613,7 +2682,7 @@ mod game {
             focus.is_some(),
             &tap_hold_held,
             |c| k.down.get(&c).copied().unwrap_or(false),
-            |c| k.cfg.lookup(&chain, c),
+            |c| k.interaction_presses.lookup(&k.cfg, &chain, c),
         );
         for t in &tap_hold_step.held {
             match &t.what {
@@ -2701,7 +2770,7 @@ mod game {
         // Split (meter.rs): each trigger's button goes by its own level, and there are no reps.
         let split = k.split.levels;
         if turned && k.pressure_held && split.is_none() {
-            let pct = (k.throttle * 100.0 + 0.5) as i32;
+            let pct = crate::meter::reported_percent(k.throttle);
             k.log.line(&alloc::format!("PRESSURE meter turned back up at {pct}%: a new press of the held trigger buttons"));
         }
         let pressure_button = |c: u16| k.cfg.keybind.iter().any(|(a, kc)| *kc == c && k.cfg.pressure_actions.iter().any(|p| p == a));
@@ -2774,9 +2843,9 @@ mod game {
             let (level, key) = (k.throttle, k.cfg.pressure_key.map(config::key_name).unwrap_or_default());
             let mut lines: Vec<String> = Vec::new();
             let both = triggers_held == [true; 2];
-            let picture = |_: f32, _: f32| match split {
-                Some(levels) => crate::meter::spec_split(levels, &key),
-                None => crate::meter::spec(level, &key, both),
+            let picture = |w: f32, h: f32| match split {
+                Some(levels) => crate::meter::spec_split_at(levels, &key, w, h),
+                None => crate::meter::spec_at(level, &key, both, w, h),
             };
             k.meter_ui.update(base, now, k.pressure_held, picture, &mut |l| lines.push(String::from(l)));
             for l in &lines {
@@ -2800,7 +2869,7 @@ mod game {
 
         // The mouse (only for the game's own window, not in menus that took the pad).
         let wheel_now = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
-        let live = focus.is_some() && state != "menu" && !phone_here && !pad_mode;
+        let live = focus.is_some() && state != "menu" && !phone_nav && !pad_mode;
         let play_cursor = focus.is_some() && state != "menu";
         let menu_blocks_look = k.picker_open || shop_accept;
         let native = k.cfg.mouse.camera == CameraMode::Native && crate::LOOK_HOOKED.load(Ordering::Relaxed);
@@ -2818,7 +2887,7 @@ mod game {
         // opens it while held): the mouse's up / down sets the meter (up = more) and nothing else
         // gets the mouse meanwhile. The meter shows on screen while it is open.
         // Fishing uses Alt for the fast reel rate and owns it while the line is out.
-        let pressure_live = live && !k.fishing_active && !meditation;
+        let pressure_live = live && !phone_here && !k.fishing_active && !meditation;
         // The safe drill, by what the game reads (meter.rs): watched while the triggers are in use
         // or asked for, and told only once the game has had the time to read everything it does.
         let hint_ms = runtime::trigger_hint_ms();
@@ -2854,11 +2923,11 @@ mod game {
         let pressure_down = k.pressure_toggle.step(pressure_key, pressure_live, now, pressure_dy);
         if pressure_down != k.pressure_held {
             k.pressure_held = pressure_down;
-            let pct = (k.throttle * 100.0 + 0.5) as i32;
+            let pct = crate::meter::reported_percent(k.throttle);
             let how = if k.pressure_toggle.latched { "tapped: open until the next tap" } else { "held" };
             let l = if let Some([left, right]) = k.split.levels {
                 let state = if pressure_down { "open" } else { "closed" };
-                alloc::format!("PRESSURE meter {state} ({how}), split: left {}% right {}%", (left * 100.0 + 0.5) as i32, (right * 100.0 + 0.5) as i32)
+                alloc::format!("PRESSURE meter {state} ({how}), split: left {}% right {}%", crate::meter::reported_percent(left), crate::meter::reported_percent(right))
             } else if pressure_down {
                 alloc::format!("PRESSURE meter open ({how}): the mouse sets it ({pct}%)")
             } else {
@@ -2880,7 +2949,7 @@ mod game {
         let split_changed = k.split.step(split_input);
         runtime::SPLIT_TRIGGERS.store(k.split.levels.is_some(), Ordering::Relaxed);
         if split_changed {
-            let pct = (k.throttle * 100.0 + 0.5) as i32;
+            let pct = crate::meter::reported_percent(k.throttle);
             k.log.line(&if k.split.levels.is_some() {
                 let why = if drill { "the safe drill" } else { "moved sideways" };
                 alloc::format!("PRESSURE triggers split ({why}): up / down sets the left one, sideways the right one")
@@ -3327,6 +3396,30 @@ mod game {
                         hooks::learn::SOURCES[id].load(Ordering::Relaxed)
                     );
                     k.log.line(&l);
+                }
+            }
+        }
+        let cut_eligible = live && world && !pad_mode && state == "foot" && !in_vehicle && !on_map
+            && !minigame && !menu_blocks_look && !wheel_now && !pressure_down && !k.fishing_active
+            && !cable && !pool_shot && !pool_ball && !pool_cue && !aim && !radio
+            && (!k.grate.watching || !crate::menu::system_paused(base));
+        let dx = next_last.get(&crate::grate::MOVE).copied().unwrap_or(0.0);
+        let before = k.grate.active;
+        let watching = k.grate.step(frame, runtime::grate_pair(), cut_eligible, dx, hooks::learn::read_within);
+        hooks::learn::set_tracking(hooks::learn::GRATE_READS, watching);
+        if before != k.grate.active {
+            k.log.line(&alloc::format!("GRATE active={}", k.grate.active));
+        }
+        if k.grate.active && k.grate.mapped {
+            // Do not publish a second copy of the same direction over the queued event.
+            drive.retain(|d| d.id != crate::grate::MOVE);
+        }
+        if let Some(value) = k.grate.transition(k.kb_dev < 32) {
+            if k.kb_dev < 32 {
+                // SAFETY: same registered device and queue as push_key above.
+                unsafe { push_value(base, k.kb_dev, crate::grate::SOURCE, value); }
+                if k.cfg.log_reads {
+                    k.log.line(&alloc::format!("GRATE axis={value}"));
                 }
             }
         }
@@ -3841,6 +3934,7 @@ mod game {
                 meditation: false,
                 mg_ptr: (0.0, 0.0),
                 kb_dev: 0xFF,
+                grate: Default::default(),
                 virt_down: Vec::new(),
                 talk_shut: Vec::new(),
                 picker_open: false,
@@ -3901,6 +3995,7 @@ mod game {
                 hand_raw: None,
                 hand_dumped: Vec::new(),
                 melee: false,
+                interaction_presses: Default::default(),
                 pool_shot: false,
                 pool_cue: false,
                 pool_stick: Default::default(),
@@ -3941,6 +4036,7 @@ mod game {
                 menu_dumps: 0,
                 phone_on: false,
                 phone_browsed: false,
+                phone_nav_was: false,
                 phone_call: Default::default(),
                 phone_call_on: false,
                 phone_buttons: [false; 2],
@@ -4006,9 +4102,57 @@ mod game {
     // Started by the runtime; the slow work runs from the per-frame step.
     pub mod runtime {
         use super::*;
-        use core::sync::atomic::{AtomicBool, AtomicU64};
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+
+        static CUT_HINT: AtomicU32 = AtomicU32::new(0);
+        static HORIZONTAL_HINT: AtomicU32 = AtomicU32::new(0);
+        pub fn note_grate_prompt(action: &str) {
+            let at = match action {
+                "ATTACK" => &CUT_HINT,
+                "MOVE_LR" => &HORIZONTAL_HINT,
+                _ => return,
+            };
+            at.store(hooks::learn::frame(), Ordering::Relaxed);
+        }
+        pub(super) fn grate_pair() -> (u32, u32) {
+            (CUT_HINT.load(Ordering::Relaxed), HORIZONTAL_HINT.load(Ordering::Relaxed))
+        }
 
         static SHOP_HINTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        pub(super) static INTERACTIONS: crate::interaction::Hints = crate::interaction::Hints::new();
+        pub(super) static WATCH_INTERACTIONS: AtomicBool = AtomicBool::new(false);
+        static WIDGETS: host::lock::Lock<crate::prompt_widgets::Widgets> =
+            host::lock::Lock::new(crate::prompt_widgets::Widgets::new());
+
+        pub fn remember_interaction_widget(widget: usize, vtable: usize, token: &str) {
+            if INTERACTIONS.watches(token) {
+                WIDGETS.lock().remember(widget, vtable);
+            }
+        }
+
+        pub(super) fn refresh_interaction_widgets(now: u64, force: bool) {
+            static LAST_REFRESH: AtomicU64 = AtomicU64::new(0);
+            if !force && now.saturating_sub(LAST_REFRESH.load(Ordering::Relaxed)) < 50 {
+                return;
+            }
+            // Copy the addresses under the lock. Never block the UI while reading them.
+            let widgets = *WIDGETS.lock();
+            LAST_REFRESH.store(now, Ordering::Relaxed);
+            widgets.visit(host::os::read_memory, |token| INTERACTIONS.observe(token, now));
+        }
+
+        pub fn watch_interactions() -> bool {
+            WATCH_INTERACTIONS.load(Ordering::Relaxed)
+        }
+
+        pub fn note_interaction_hint(token: &str) {
+            INTERACTIONS.observe(token, sys::now_ms());
+        }
+
+        pub fn note_interaction_icons(token: &str, ring: bool) {
+            INTERACTIONS.observe_icons(token, sys::now_ms(), ring);
+        }
 
         pub(crate) fn set_shop_hints(tabs: bool, accept: bool, throttle: Option<u16>) {
             SHOP_HINTS.store(u32::from(tabs) | (u32::from(accept) << 1) | (u32::from(throttle.unwrap_or(0)) << 2), Ordering::Relaxed);

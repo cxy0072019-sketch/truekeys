@@ -76,7 +76,7 @@ impl SettingsTab {
                             let (mut n, mut skipped) = (0, Vec::new());
                             for f in files {
                                 let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                                match crate::app::files::read_text(&f).ok_or_else(|| tr("unreadable").to_string()).and_then(|t| crate::app::share::read(&stem, &t)) {
+                                match crate::app::files::read_checked(&f).map_err(|e| e.to_string()).and_then(|t| crate::app::share::read(&stem, &t)) {
                                     Ok(i) if shared.profiles.create(&i.name, &i.text).is_ok() => n += 1,
                                     _ => skipped.push(stem),
                                 }
@@ -302,8 +302,9 @@ impl SettingsTab {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_enabled(!shared.busy(), egui::Button::new(tr("Restore"))).clicked()
                                     && backups::is_backup(&dir, &b.path) {
-                                        if let Some(text) = crate::app::files::read_text(&b.path) {
-                                            shared.apply(text, tr("Backup"), None);
+                                        match crate::app::files::read_checked(&b.path) {
+                                            Ok(text) => shared.apply(text, tr("Backup"), None),
+                                            Err(e) => shared.toast(tr_format!("Couldn't read the backup ({e}).", e = e), false),
                                         }
                                     }
                             });
