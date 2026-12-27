@@ -400,7 +400,7 @@ impl BindingsTab {
     /// Reads a shared preset file and opens the import dialog for it.
     pub fn open_import(&mut self, path: &std::path::Path, shared: &mut Shared) {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(raw) = crate::app::files::read_text(path) else {
+        let Ok(raw) = crate::app::files::read_checked(path) else {
             shared.toast(format!("Couldn't read {}.", path.display()), false);
             return;
         };
@@ -1340,7 +1340,7 @@ impl BindingsTab {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(theme::muted("Add it as"));
-                ui.selectable_value(&mut pk.to, AddTo::Section, "This state, live").on_hover_text(format!("Goes in [{}]: works at once, also while the game runs.", state.sections[0]));
+                ui.selectable_value(&mut pk.to, AddTo::Section, "This state, live").on_hover_text(format!("Goes in [{}]: works at once, also while the game runs.", self.ed.as_ref().map_or(state.sections[0], |ed| state.edit_section(&ed.model))));
                 ui.selectable_value(&mut pk.to, AddTo::Native, "Native key").on_hover_text("The game's own binding: its prompts show this key. Applies when the game starts; each action has one native key.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.checkbox(&mut pk.unnamed, RichText::new("Show unnamed and unusable actions").color(theme::MUTED).size(12.0));
@@ -1489,7 +1489,7 @@ impl BindingsTab {
                     }
                     if ui.button("Open…").clicked() {
                         if let Some(path) = rfd::FileDialog::new().add_filter("truekeys.ini", &["ini", "txt"]).pick_file() {
-                            match crate::app::files::read_text(&path) {
+                            match crate::app::files::read_checked(&path).ok() {
                                 Some(t) => {
                                     ed.set_text(t);
                                     shared.toast("Opened: review it on the Bindings tab, then Save.", true);

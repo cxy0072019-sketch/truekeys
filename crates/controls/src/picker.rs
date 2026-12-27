@@ -8,8 +8,8 @@ pub fn cancel_held(cfg: &Config, held: &[u16]) -> bool {
 }
 
 /// The picker stays on foot. Borrow only the menu wheel while it owns the selection.
-pub fn wheel_targets<'a>(cfg: &'a Config, chain: &[usize], code: u16, open: bool) -> Option<&'a [Target]> {
-    let original = cfg.lookup(chain, code)?;
+pub fn route<'a>(cfg: &'a Config, code: u16, open: bool, targets: Option<&'a [Target]>) -> Option<&'a [Target]> {
+    let original = targets?;
     if open && matches!(code, WHEEL_UP | WHEEL_DOWN)
         && matches!(original, [Target { what: What::Weapon(WeaponOp::Prev | WeaponOp::Next),
             toggle: false, short: false, hold: false, tap: false, .. }])
@@ -28,6 +28,19 @@ pub fn widget_visible(flags: u32, enabled: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wheel_targets<'a>(cfg: &'a Config, chain: &[usize], code: u16, open: bool) -> Option<&'a [Target]> {
+        route(cfg, code, open, cfg.lookup(chain, code))
+    }
+
+    #[test]
+    fn a_prompt_filtered_out_before_the_picker_stays_filtered() {
+        let cfg = Config::parse(include_str!("../../../config/truekeys.ini")).0;
+        let key = crate::config::key_code("Mouse1").unwrap();
+        assert_eq!(route(&cfg, key, true, Some(&[])), Some(&[][..]));
+        assert!(route(&cfg, WHEEL_UP, true, None).is_none());
+        assert_eq!(route(&cfg, WHEEL_DOWN, true, Some(&[])), Some(&[][..]));
+    }
 
     #[test]
     fn picker_survives_redraw_but_rejects_disabled_or_hidden_widgets() {
