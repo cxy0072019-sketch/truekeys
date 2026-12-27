@@ -520,6 +520,7 @@ mod game {
         grate: crate::grate::Grate,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
+        wayland: crate::native_host::Keyboard,
         door: crate::door::Door,
         /// Held keys that don't open [talk] until they are let go: a mouse button it binds was already
         /// held for the game when they went down.
@@ -883,19 +884,19 @@ mod game {
     /// When to try listening to the display server (again), ms; 0 = at once, MAX = it listens.
     static NATIVE_START: AtomicU64 = AtomicU64::new(0);
 
-    /// The mouse on a native host (host::native): there are no window messages to take it from.
-    fn native_mouse(k: &mut Controls, now: u64) {
+    /// Poll the native mouse and the optional Wayland keyboard in the same dispatch.
+    fn native_mouse(k: &mut Controls, now: u64) -> Vec<u8> {
         use host::native::pointer;
         let at = NATIVE_START.load(Ordering::Relaxed);
         if at != u64::MAX && now >= at {
-            let (next, l) = match pointer::start() {
+            let (next, l) = match pointer::start(k.cfg.pengvin_wayland_keyboard) {
                 Ok(how) => (u64::MAX, alloc::format!("MOUSE listening: {how}")),
                 Err(e) => (now + 10_000, alloc::format!("MOUSE not listening ({e}): no mouse; trying again in 10 s")),
             };
             NATIVE_START.store(next, Ordering::Relaxed);
             k.log.line(&l);
         }
-        pointer::poll();
+        let keys = pointer::poll();
         if pointer::take_focus_loss() {
             camera::set_focused(false);
         }
@@ -903,6 +904,7 @@ mod game {
         camera::add_counts(dx, dy);
         add_wheel(pointer::take_wheel());
         camera::SEEN.store(pointer::events() as i32, Ordering::Relaxed);
+        keys
     }
 
     /// Set once the window subclass is in: (hwnd, previous window procedure), for the log.
@@ -1583,6 +1585,7 @@ mod game {
                         || {
                             // No matching key-up belongs to a different device.
                             k.virt_down.clear();
+                            k.wayland.forwarded.clear();
                             k.grate.transition(false);
                         },
                     ) {
@@ -2004,9 +2007,7 @@ mod game {
 
         // Keys. The game's keyboard table has the keyboard (only while the game has focus);
         // mouse buttons come from Windows while the game's window is in front.
-        if host::native::on() {
-            native_mouse(k, now);
-        }
+        let mut wayland = if host::native::on() { native_mouse(k, now) } else { Vec::new() };
         let window = host::os::focused_window();
         // Overlay mode (overlay.rs): for the rest of the step the game's window isn't in front, so
         // no key, click or mouse movement is taken; the cursor is let out below.
@@ -2018,6 +2019,7 @@ mod game {
         let exit_tap = was_overlay && crate::confine::take_overlay_tap(k.cfg.overlay_key);
         let presses = host::os::take_presses();
         let mut table = host::keys::read_game_keyboard();
+        k.wayland.sample(&table.0, &mut wayland);
         let overlay_down = |code| {
             if exit_tap && Some(code) == k.cfg.overlay_key {
                 return true;
@@ -2026,6 +2028,7 @@ mod game {
                 crate::confine::key_down_or(code, presses >> code & 1 != 0)
             } else {
                 code < config::WHEEL_UP && (table.0[usize::from(code)] & KEY_DOWN != 0
+                    || (k.cfg.pengvin_wayland_keyboard && wayland.contains(&(code as u8)))
                     || host::os::async_key_down(i32::from(code)))
             }
         };
@@ -2090,6 +2093,11 @@ mod game {
                 }
             }
         }
+        // Only the controls and their live highlights use the supplemented
+        // sample. Preserve host input for its own filters and diagnostics.
+        let real_input = (!wayland.is_empty()).then(|| table.clone());
+        let accept = k.cfg.pengvin_wayland_keyboard && focus.is_some() && !was_overlay;
+        k.wayland.merge_native_keys(&mut table.0, &wayland, &k.keys, accept, k.cfg.overlay_key);
         // Clicks shorter than the time between two steps: down for this step all the same.
         let mut held: Vec<u16> = Vec::new();
         for &code in &k.keys {
@@ -2110,7 +2118,8 @@ mod game {
                 // twin too (Right arrow = Num6): a numpad key counts only when the OS doesn't have
                 // its twin down, or has the numpad key itself down.
                 c @ (0x60..=0x69 | 0x6E) if focus.is_some() && crate::numpad_twin(c).is_some_and(|t| host::os::async_key_down(i32::from(t))) => {
-                    table.0[usize::from(c)] & KEY_DOWN != 0 && host::os::async_key_down(i32::from(c))
+                    table.0[usize::from(c)] & KEY_DOWN != 0
+                        && (host::os::async_key_down(i32::from(c)) || k.wayland.forwarded.contains(&c))
                 }
                 c => table.0[usize::from(c)] & KEY_DOWN != 0,
             };
@@ -2148,6 +2157,7 @@ mod game {
         let keys_down = wheel != 0
             || held.iter().any(|&c| !spare(usize::from(c)))
             || table.0.iter().enumerate().any(|(c, &d)| d & KEY_DOWN != 0 && !spare(c));
+        let table = real_input.as_ref().unwrap_or(&table);
         let auto = k.cfg.host_pad == config::HostPad::Auto;
         // SAFETY: the game image is mapped at `base`; seven bytes of its code.
         let auto_ok = k.installed.pad
@@ -3225,6 +3235,7 @@ mod game {
                 virt.push(c);
             }
         }
+        k.wayland.queue(k.kb_dev, !pad_mode && focus.is_some(), &mut virt);
         // Not while a layer that is on binds the button itself (the radio menu's clicks don't
         // also shoot or aim).
         // Nor while the weapon wheel is open (and a moment after its key is let go): its clicks
@@ -4557,6 +4568,7 @@ mod game {
                 kb_dev: 0xFF,
                 grate: Default::default(),
                 virt_down: Vec::new(),
+                wayland: Default::default(),
                 overlay: crate::overlay::Switch::default(),
                 door: Default::default(),
                 talk_shut: Vec::new(),

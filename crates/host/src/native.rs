@@ -8,7 +8,7 @@
 //! - `VirtualProtect`, `VirtualQuery`, the process heap, `ReadProcessMemory`,
 //!   `FlushInstructionCache`: our own, on the C library already in the process ([`os`]);
 //! - window messages (focus, buttons, wheel, raw mouse movement): read from the display server
-//!   ([`pointer`]). Keys need nothing: the host fills the game's keyboard table.
+//!   ([`pointer`]). The game normally gets its keys directly. Wayland can fill in missing keys on request.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

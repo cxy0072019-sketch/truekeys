@@ -92,6 +92,13 @@ X11). PengVIn keeps the pointer hidden and locked to the window, so menus and th
 arrow: the item under truekeys' own pointer lights up as you move. PengVIn's keys for letting go of
 the mouse, F2 and the key left of 1, still work.
 
+If PengVIn drops keyboard input on Wayland, an experimental fallback is available. With the game
+closed, add `pengvin_wayland_keyboard = on` under `[options]` in `truekeys.ini`. Leave it off (the
+default) if the keyboard already works. It uses the host's loaded libxkbcommon and the compositor's
+keymap. It only reads keys on the first surface shared by the pointer and keyboard. Release any
+held keys after changing layouts or returning to the window. The fallback skips unknown symbols
+and F13–F24. It does not lock the pointer. Remove the line and restart to disable it.
+
 On a German QWERTZ keyboard, if pressing Y triggers the binding for Z and vice versa, turn on
 **Swap Y and Z in PengVIn prompts** in **Settings** and click **Save** on **Bindings**
 (`pengvin_swap_yz_prompts = on` under `[options]` in `truekeys.ini`). Keep binding actions to the

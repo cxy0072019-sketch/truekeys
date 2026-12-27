@@ -3,7 +3,7 @@
 //!
 //! **Wayland.** Only the client that owns the window gets its input, so the plug-in listens on the
 //! connection the host already has: a `wl_pointer`, a `zwp_relative_pointer_v1` and a
-//! `wl_keyboard` (for the focus) of its own, on an event queue of its own. Compositors send input to
+//! `wl_keyboard` (for focus and optional key delivery) of its own, on an event queue of its own. Compositors send input to
 //! each of a client's objects, so the host's are not disturbed; the host's thread reads the
 //! socket and libwayland sorts the events into the queues. The connection is found in the host
 //! program's own data: a pointer to a `wl_display`, which starts with the address of libwayland's
@@ -15,6 +15,7 @@
 //! [`poll`] runs on one thread at a time (the controls' per-frame step).
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::ffi::{c_void, CStr};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
@@ -122,17 +123,24 @@ enum Source {
 static SOURCE: crate::lock::Lock<Option<Source>> = crate::lock::Lock::new(None);
 
 /// Starts listening (the game's window is up). What it listens to, or why it can't, for the log.
-pub fn start() -> Result<&'static str, &'static str> {
+pub fn start(wayland_keys: bool) -> Result<&'static str, &'static str> {
     let mut source = SOURCE.lock();
     if source.is_some() {
         return Ok("already listening");
     }
     // SAFETY: the libraries' documented functions, on a display found in this process.
     unsafe {
-        let why = match Wayland::start() {
+        let why = match Wayland::start(wayland_keys) {
             Ok(w) => {
+                let keyboard = w.keys.is_some();
                 *source = Some(Source::Wayland(w));
-                return Ok("Wayland, on the host's connection");
+                return Ok(if keyboard {
+                    "Wayland, on the host's connection, keyboard fallback requested"
+                } else if wayland_keys {
+                    "Wayland, on the host's connection, keyboard fallback unavailable (libxkbcommon)"
+                } else {
+                    "Wayland, on the host's connection"
+                });
             }
             Err(why) => why,
         };
@@ -146,20 +154,24 @@ pub fn start() -> Result<&'static str, &'static str> {
     }
 }
 
-/// Takes in what has happened since the last call. Never waits.
-pub fn poll() {
+/// Takes in pending events and returns the optional keyboard sample for this frame.
+pub fn poll() -> Vec<u8> {
     let mut source = SOURCE.lock();
     let alive = match source.as_mut() {
         // SAFETY: as in start.
         Some(Source::Wayland(w)) => unsafe { Wayland::poll(&mut **w) },
         // SAFETY: as in start.
         Some(Source::X11(x)) => unsafe { x.poll() },
-        None => return,
+        None => return Vec::new(),
     };
     if !alive {
         // The connection broke: the game ends with it. Nothing more to read.
         set_focus(false);
         *source = None;
+    }
+    match source.as_mut() {
+        Some(Source::Wayland(w)) if focused() => w.keys.as_mut().map(|k| k.sample()).unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -232,6 +244,7 @@ struct Wayland {
     manager: Proxy,
     pointer: Proxy,
     keyboard: Proxy,
+    keys: Option<keyboard::Keyboard>,
     relative: Proxy,
     mouse: Mouse,
 }
@@ -352,8 +365,11 @@ macro_rules! functions {
     }};
 }
 
+#[path = "keyboard.rs"]
+mod keyboard;
+
 impl Wayland {
-    unsafe fn start() -> Result<Box<Self>, &'static str> {
+    unsafe fn start(wayland_keys: bool) -> Result<Box<Self>, &'static str> {
         let lib = Library::open(c"libwayland-client.so.0", true).ok_or(NO_WAYLAND)?;
         let interface = lib.get(c"wl_display_interface");
         if interface == 0 {
@@ -387,6 +403,7 @@ impl Wayland {
             manager: null,
             pointer: null,
             keyboard: null,
+            keys: if wayland_keys { keyboard::Keyboard::open().ok() } else { None },
             relative: null,
             mouse: Mouse::default(),
         });
@@ -484,6 +501,9 @@ impl Wayland {
             self.api.destroy(core::mem::replace(&mut self.relative, core::ptr::null_mut()), RELATIVE_DESTROY);
             self.api.destroy(core::mem::replace(&mut self.pointer, core::ptr::null_mut()), POINTER_RELEASE);
             self.mouse.over = false;
+            if let Some(k) = &mut self.keys {
+                k.pointer(0);
+            }
             BUTTONS.store(0, Relaxed);
         } else if self.pointer.is_null() {
             self.pointer = (self.api.marshal)(self.seat, GET_POINTER, self.api.pointer, version, 0, [0].as_mut_ptr());
@@ -496,6 +516,9 @@ impl Wayland {
             const KEYBOARD_RELEASE: u32 = 0;
             self.api.destroy(core::mem::replace(&mut self.keyboard, core::ptr::null_mut()), KEYBOARD_RELEASE);
             self.mouse.keyboard = false;
+            if let Some(k) = &mut self.keys {
+                k.unplug();
+            }
             set_focus(self.mouse.over);
         } else if self.keyboard.is_null() {
             self.keyboard = (self.api.marshal)(self.seat, GET_KEYBOARD, self.api.keyboard, version, 0, [0].as_mut_ptr());
@@ -512,15 +535,16 @@ impl Wayland {
 }
 
 impl Mouse {
-    fn keyboard_focus(&self, current: Proxy, sender: Proxy, event: u32) {
+    fn keyboard_focus(&self, current: Proxy, sender: Proxy, event: u32) -> bool {
         if !self.keyboard || sender.is_null() || sender != current {
-            return;
+            return false;
         }
         match event {
             1 => set_focus(true),
             2 => set_focus(false),
             _ => {}
         }
+        true
     }
 
     fn on_pointer(&mut self, event: u32, args: &[Arg]) {
@@ -587,28 +611,38 @@ impl Mouse {
 
 /// Every event of our objects.
 unsafe extern "sysv64" fn dispatch(what: *const c_void, proxy: Proxy, event: u32, _message: *const c_void, args: *const Arg) -> i32 {
-    if what as usize == KEYBOARD && event == 0 {
-        // The keymap fd belongs to the receiver, including for a retired keyboard.
+    let me = LISTENER.load(Acquire);
+    if what as usize == KEYBOARD {
         if !args.is_null() {
-            os::close(args.add(1).cast::<i32>().read());
+            if let Some(w) = me.as_mut() {
+                if w.mouse.keyboard_focus(w.keyboard, proxy, event) {
+                    if let Some(k) = &mut w.keys {
+                        k.event(event, args);
+                    }
+                }
+            }
+            // The keymap fd belongs to the receiver, including for a retired keyboard.
+            if event == 0 {
+                os::close(args.add(1).cast::<i32>().read());
+            }
         }
         return 0;
     }
-    let me = LISTENER.load(Acquire);
-    if me.is_null() {
-        return 0;
-    }
-    let w = &mut *me;
-    if what as usize == KEYBOARD {
-        w.mouse.keyboard_focus(w.keyboard, proxy, event);
-        return 0;
-    }
+    let Some(w) = me.as_mut() else { return 0 };
     // The longest event read here has 6 arguments; libwayland's array has room for 20.
     let args = core::slice::from_raw_parts(args, 6);
     match what as usize {
         REGISTRY => w.on_registry(proxy, event, args),
         SEAT => w.on_seat(event, args),
-        POINTER => w.mouse.on_pointer(event, args),
+        POINTER => {
+            if proxy == w.pointer && !proxy.is_null() && event <= 1 {
+                if let Some(k) = &mut w.keys {
+                    // Enter and leave only. No cursor or pointer-lock requests.
+                    k.pointer(if event == 0 { args[1] } else { 0 });
+                }
+            }
+            w.mouse.on_pointer(event, args);
+        }
         // dx, dy as the mouse sent them (unaccelerated), in 1/256: what Windows calls raw input.
         RELATIVE if event == 0 => moved(fixed(args[4]), fixed(args[5])),
         _ => {}

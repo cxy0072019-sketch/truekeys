@@ -31,6 +31,14 @@ pub(super) fn close(fd: i32) {
     unsafe { syscall(SYS_CLOSE, [fd as usize, 0, 0, 0, 0, 0]) };
 }
 
+/// Read a Wayland keymap from the start without sharing a file offset.
+pub(super) fn read_keymap(fd: i32, text: &mut [u8]) -> bool {
+    const SYS_PREAD64: usize = 17;
+    // SAFETY: a descriptor received from the compositor and our own writable buffer.
+    let n = unsafe { syscall(SYS_PREAD64, [fd as usize, text.as_mut_ptr() as usize, text.len(), 0, 0, 0]) };
+    n == text.len() as isize
+}
+
 pub(super) fn getpid() -> u32 {
     // SAFETY: no arguments, never fails.
     unsafe { syscall(SYS_GETPID, [0; 6]) as u32 }

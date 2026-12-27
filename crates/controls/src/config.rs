@@ -277,6 +277,8 @@ pub struct Config {
     pub pressure_note: bool,
     /// PengVIn can report the opposite letter for Y and Z on QWERTZ.
     pengvin_swap_yz_prompts: bool,
+    /// Allow a Wayland key to fill a gap in PengVIn's keyboard table.
+    pub pengvin_wayland_keyboard: bool,
     /// The game runs under VODKA (set by the installer's VODKA option): its own keyboard and
     /// mouse mode is switched off in the bindings file it uses (vodka.rs).
     pub vodka: bool,
@@ -325,7 +327,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, plane_look_key: None, tap_ms: 120, hold_ms: 220, wheel_ms: 120, wheel_gap_ms: 130, host_pad: HostPad::Auto, log: false, log_reads: false, pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, pengvin_swap_yz_prompts: false, vodka: false, overlay_key: None, pressure_actions: Vec::new(), car_throttle: Default::default(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, plane_look_key: None, tap_ms: 120, hold_ms: 220, wheel_ms: 120, wheel_gap_ms: 130, host_pad: HostPad::Auto, log: false, log_reads: false, pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, pengvin_swap_yz_prompts: false, pengvin_wayland_keyboard: false, vodka: false, overlay_key: None, pressure_actions: Vec::new(), car_throttle: Default::default(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -535,6 +537,7 @@ impl Config {
     pub fn parse_for_host(text: &str, pengvin: bool) -> (Config, Vec<String>) {
         let (mut cfg, notes) = Self::parse(text);
         cfg.pengvin_swap_yz_prompts &= pengvin;
+        cfg.pengvin_wayland_keyboard &= pengvin;
         (cfg, notes)
     }
 
@@ -715,6 +718,13 @@ impl Config {
                     "on" => true,
                     "off" => false,
                     _ => return Err(alloc::format!("pressure_note: expected on or off, not {value}")),
+                }
+            }
+            "pengvin_wayland_keyboard" => {
+                self.pengvin_wayland_keyboard = match value.to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(alloc::format!("pengvin_wayland_keyboard: expected on or off, not {value}")),
                 }
             }
             "pengvin_swap_yz_prompts" => {
