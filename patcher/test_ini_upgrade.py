@@ -88,6 +88,21 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn('Enter = GAME_MENU_ACCEPT', merged)
         self.assertFalse(up.same_bindings(up.parse(user), up.parse(base + '[mouse]\nsensitivity = 1\n')))
 
+    def test_repeated_options_keep_the_effective_last_value(self):
+        old = '[options]\nvodka = off\n[options]\nvodka = on\n'
+        user = '[options]\nvodka = on\n[options]\nvodka = off\n'
+        new = '[options]\nvodka = on\noverlay_key =\n'
+        self.assertFalse(up.same_bindings(up.parse(old), up.parse(user)))
+        text, _ = up.merge(user, old, new)
+        self.assertEqual(text, '[options]\nvodka = on\nvodka = off\noverlay_key =\n')
+
+    def test_inheritance_matters_on_empty_sections(self):
+        old = '[car : vehicle]\n'
+        user = '[car : -]\n'
+        self.assertFalse(up.same_bindings(up.parse(old), up.parse(user)))
+        text, _ = up.merge(user, old, '[bike]\n')
+        self.assertIn('[car : -]', text)
+
     def test_current_file_is_left_alone(self):
         result, text, _ = self.run_upgrade(NEW)
         self.assertEqual(result, 'current')

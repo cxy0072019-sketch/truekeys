@@ -82,16 +82,25 @@ def common(a, b):
     return n
 
 
+def by_key(section):
+    # Repeated options use their last value. Only order between different keys is irrelevant.
+    result = collections.defaultdict(list)
+    for key, value in section.entries():
+        result[key].append(value)
+    return result
+
+
 def same_bindings(a, b):
     sa, sb = by_name(a), by_name(b)
-    names = {n for n in sa if sa[n].entries()} | {n for n in sb if sb[n].entries()}
-    return all(n in sa and n in sb and collections.Counter(sa[n].entries()) == collections.Counter(sb[n].entries()) for n in names)
+    names = {s.name for s in a + b if s.entries() or parent(s) is not None}
+    return all(n in sa and n in sb and parent(sa[n]) == parent(sb[n])
+               and by_key(sa[n]) == by_key(sb[n]) for n in names)
 
 
 def changed_keys(user, base):
     """Keys whose lines differ between the user's section and the base's (added, removed, edited)."""
-    u, b = collections.Counter(user.entries()), collections.Counter(base.entries())
-    return {k for k, _ in (u - b) + (b - u)}
+    u, b = by_key(user), by_key(base)
+    return {k for k in u.keys() | b.keys() if u.get(k) != b.get(k)}
 
 
 def merge(user_text, base_text, new_text):
@@ -135,7 +144,7 @@ def merge(user_text, base_text, new_text):
         if sec.name in new_names or sec.header is None:
             continue
         b = sb.get(sec.name)
-        if b is not None and not changed_keys(sec, b):
+        if b is not None and parent(sec) == parent(b) and not changed_keys(sec, b):
             continue
         out.append('')
         out.append(sec.header)

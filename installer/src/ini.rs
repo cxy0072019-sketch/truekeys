@@ -108,35 +108,35 @@ fn common(a: &[Section], b: &[Section]) -> usize {
         .sum()
 }
 
-/// Whether two files bind the same (comments, spacing and order aside).
+/// Whether two files bind the same (ignoring comments, spacing and order between different keys).
 pub fn same_bindings_text(a: &str, b: &str) -> bool {
     same_bindings(&parse(a), &parse(b))
 }
 
+// Order between keys does not matter. Repeated values of one key are
+// ordered: an option written twice takes its last value.
+fn by_key(s: &Section) -> BTreeMap<String, Vec<String>> {
+    let mut m = BTreeMap::new();
+    for (key, value) in s.entries() {
+        m.entry(key).or_insert_with(Vec::new).push(value);
+    }
+    m
+}
+
 fn same_bindings(a: &[Section], b: &[Section]) -> bool {
-    let names: BTreeSet<&str> = a.iter().chain(b).filter(|s| !s.entries().is_empty()).map(|s| s.name.as_str()).collect();
+    let names: BTreeSet<&str> = a.iter().chain(b)
+        .filter(|s| !s.entries().is_empty() || parent(Some(s)).is_some())
+        .map(|s| s.name.as_str()).collect();
     names.into_iter().all(|n| match (find(a, n), find(b, n)) {
-        (Some(x), Some(y)) => counts(x.entries()) == counts(y.entries()),
+        (Some(x), Some(y)) => parent(Some(x)) == parent(Some(y)) && by_key(x) == by_key(y),
         _ => false,
     })
 }
 
-/// Keys whose lines differ between the user's section and the base's (added, removed, edited).
 fn changed_keys(user: &Section, base: Option<&Section>) -> BTreeSet<String> {
-    let cu = counts(user.entries());
-    let cb = counts(base.map(|b| b.entries()).unwrap_or_default());
-    let mut keys = BTreeSet::new();
-    for ((k, v), n) in &cu {
-        if cb.get(&(k.clone(), v.clone())).copied().unwrap_or(0) < *n {
-            keys.insert(k.clone());
-        }
-    }
-    for ((k, v), n) in &cb {
-        if cu.get(&(k.clone(), v.clone())).copied().unwrap_or(0) < *n {
-            keys.insert(k.clone());
-        }
-    }
-    keys
+    let u = by_key(user);
+    let b = base.map(by_key).unwrap_or_default();
+    u.keys().chain(b.keys()).filter(|k| u.get(*k) != b.get(*k)).cloned().collect()
 }
 
 /// The new default with the user's changes (relative to `base`) put back; and what was kept,
@@ -189,7 +189,7 @@ pub fn merge(user_text: &str, base_text: &str, new_text: &str) -> (String, Vec<(
             continue;
         }
         if let Some(b) = find(&base, &sec.name) {
-            if changed_keys(sec, Some(b)).is_empty() {
+            if parent(Some(sec)) == parent(Some(b)) && changed_keys(sec, Some(b)).is_empty() {
                 continue;
             }
         }
@@ -286,6 +286,25 @@ mod tests {
         assert_ne!(lines.len(), first().split_inclusive('\n').count());
         let Outcome::Upgraded { text, .. } = run(&lines.concat()) else { panic!("not upgraded") };
         assert!(!bindings(&text, "foot").iter().any(|(k, _)| k == "Mouse3"));
+    }
+
+    #[test]
+    fn repeated_options_keep_the_effective_last_value() {
+        let old = "[options]\nvodka = off\n[options]\nvodka = on\n";
+        let user = "[options]\nvodka = on\n[options]\nvodka = off\n";
+        let new = "[options]\nvodka = on\noverlay_key =\n";
+        assert!(!same_bindings_text(user, old));
+        let (text, _) = merge(user, old, new);
+        assert_eq!(text, "[options]\nvodka = on\nvodka = off\noverlay_key =\n");
+    }
+
+    #[test]
+    fn inheritance_is_part_of_a_binding_even_in_an_empty_section() {
+        let old = "[car : vehicle]\n";
+        let new = "[car : -]\n";
+        assert!(!same_bindings_text(old, new));
+        assert!(matches!(upgrade(old, new, &[("old", old)]), Outcome::Upgraded { text, .. } if text == new));
+        assert!(merge(new, old, "[bike]\n").0.contains("[car : -]"));
     }
 
     #[test]
