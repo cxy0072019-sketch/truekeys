@@ -422,6 +422,7 @@ pub mod learn {
     pub const PHONE_READS: u32 = 64;
     pub const BINOCULAR_READS: u32 = 256;
     pub const GRATE_READS: u32 = 512;
+    pub const PAUSE_READS: u32 = 2048;
 
     pub fn set_tracking(mask: u32, enabled: bool) {
         let current = READ_TRACKING.load(Ordering::Relaxed) & mask != 0;
@@ -449,7 +450,8 @@ pub mod learn {
         if let Some(id) = id_of(state) {
             let binoculars = tracking & BINOCULAR_READS != 0 && crate::scope::watches_action(id);
             let grate = tracking & GRATE_READS != 0 && crate::grate::watches(id);
-            if grate || binoculars || tracking & LOG_READS != 0 || crate::fishing::watches_action(id) || crate::meter::watches_action(id) || crate::cable::watches_action(id) || crate::radiomenu::watches_action(id) || crate::pool::watches_action(id) || crate::phone_call::watches_action(id) {
+            let tab = tracking & PAUSE_READS != 0 && crate::pause_scroll::watches_action(id);
+            if grate || tab || binoculars || tracking & LOG_READS != 0 || crate::fishing::watches_action(id) || crate::meter::watches_action(id) || crate::cable::watches_action(id) || crate::radiomenu::watches_action(id) || crate::pool::watches_action(id) || crate::phone_call::watches_action(id) {
                 READ[id].store(frame(), Ordering::Relaxed);
             }
         }
