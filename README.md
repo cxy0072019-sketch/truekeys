@@ -301,8 +301,8 @@ Every layout is also on the [interactive control map](https://fivenine.github.io
 
 In a car equipped with nitrous, hold the throttle and press **B**
 (`VEH_CAR_BOOST`) to boost. **G** (`VEH_HORN`) sounds the horn even under
-throttle. Both follow your bindings. If boost is unbound or uses the same
-native key as the horn, the game keeps its shared control.
+throttle. Both follow your bindings. If boost is unbound or shares a key with
+the horn in the car controls, the game keeps its shared control.
 <p>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/car-dark.png">

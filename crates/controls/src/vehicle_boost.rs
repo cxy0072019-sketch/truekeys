@@ -10,26 +10,38 @@ pub struct Route(bool);
 impl Route {
     pub fn new(cfg: &Config) -> Self {
         const BOOST: &str = "VEH_CAR_BOOST";
-        // Keep the original dual-purpose button on unbound and shared layouts.
-        let key = |name| {
+        const HORN: &str = "VEH_HORN";
+        if cfg.host_pad == HostPad::Keep {
+            return Self(false);
+        }
+        // Check the effective car profile, including a key that reaches
+        // both actions via an alias or a direct action in the same layer.
+        let chain = cfg.chain("car", false);
+        let keys = |name: &str| {
             cfg.keybind
                 .iter()
-                .find(|(a, _)| a == name)
-                .map(|(_, code)| *code)
+                .filter_map(|(a, code)| (a == name).then_some(*code))
+                .collect::<alloc::vec::Vec<_>>()
         };
-        let bound = match key(BOOST) {
-            Some(code) => Some(code) != key("VEH_HORN"),
-            None => {
-                let chain = cfg.chain("car", false);
-                cfg.keys().into_iter().any(|code| {
-                    cfg.lookup(&chain, code).is_some_and(|ts| {
-                        ts.iter()
-                            .any(|t| matches!(&t.what, What::Action(name, _, _) if name == BOOST))
-                    })
+        let (boost, horn) = (keys(BOOST), keys(HORN));
+        let mut bound = false;
+        for code in cfg.keys() {
+            let targets = cfg.lookup(&chain, code).unwrap_or_default();
+            let sends = |action: &str, native: &[u16]| {
+                native.contains(&code) || targets.iter().any(|t| match &t.what {
+                    What::Key(key) => native.contains(key),
+                    What::Action(name, _, _) => name == action,
+                    _ => false,
                 })
+            };
+            if sends(BOOST, &boost) {
+                if sends(HORN, &horn) {
+                    return Self(false);
+                }
+                bound = true;
             }
-        };
-        Self(bound && cfg.host_pad != HostPad::Keep)
+        }
+        Self(bound)
     }
 
     pub fn active(&self, state: &str, keyboard: bool) -> bool {
@@ -137,6 +149,30 @@ mod tests {
             assert!(notes.is_empty(), "{notes:?}");
             assert_eq!(Route::new(&cfg).active("car", true), expected, "{profile}");
         }
+    }
+
+    #[test]
+    fn aliases_and_direct_actions_cannot_split_a_shared_key() {
+        let preset = include_str!("../../../config/truekeys.ini");
+        let boost = "B = VEH_CAR_BOOST";
+        let remapped = preset.replace(boost, "Z = VEH_CAR_BOOST");
+        let independent = Config::parse(&remapped).0;
+        assert!(Route::new(&independent).active("car", true));
+        for extra in [
+            "[car : vehicle]\nG = key:Z",
+            "[car : vehicle]\nZ = key:G",
+            "[car : vehicle]\nF6 = key:Z key:G",
+            "[car : vehicle]\nG = VEH_CAR_BOOST",
+            "[car : vehicle]\nZ = VEH_HORN",
+            "[native]\nG = VEH_CAR_BOOST",
+            "[native]\nZ = VEH_HORN",
+        ] {
+            let (cfg, notes) = Config::parse(&alloc::format!("{remapped}\n{extra}\n"));
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(!Route::new(&cfg).active("car", true), "{extra}");
+        }
+        let direct = Config::parse("[native]\nZ = VEH_HORN\n[car]\nZ = VEH_CAR_BOOST\n").0;
+        assert!(!Route::new(&direct).active("car", true));
     }
 
     #[test]
