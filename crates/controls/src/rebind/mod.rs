@@ -7,7 +7,7 @@
 
 pub mod table;
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -31,6 +31,8 @@ struct Bind {
     section: String,
     key: u16,
     words: Vec<String>,
+    /// Moving this assignment alone would reactivate an older line.
+    repeated: bool,
     /// [native]: the words as [`canonical_action`] has them.
     actions: Vec<String>,
 }
@@ -63,31 +65,43 @@ fn pressed(word: &str) -> Option<u16> {
 impl<'a> Doc<'a> {
     fn new(text: &'a str) -> Self {
         let mut d = Doc { lines: text.split_inclusive('\n').collect(), binds: Vec::new(), parents: Vec::new(), options: Vec::new() };
-        let mut section = String::new();
+        let mut section = "";
+        let mut first = BTreeMap::new();
         for (n, &raw) in d.lines.iter().enumerate() {
             let raw = if n == 0 { raw.strip_prefix('\u{feff}').unwrap_or(raw) } else { raw };
             let line = raw.split('#').next().unwrap_or("").trim();
             if let Some(h) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 let (name, parent) = h.split_once(':').map_or((h, None), |(a, b)| (a, Some(b.trim())));
-                section = name.trim().to_string();
+                section = name.trim();
                 let parent = match parent {
                     Some("-" | "") => None,
                     Some(p) => Some(p.to_string()),
                     None => (section != "common").then(|| "common".to_string()),
                 };
                 d.parents.retain(|(s, _)| *s != section);
-                d.parents.push((section.clone(), parent));
+                d.parents.push((section.to_string(), parent));
                 continue;
             }
             let Some((key, rest)) = line.split_once('=') else { continue };
-            match section.as_str() {
+            match section {
                 "" | "groups" | "mouse" => {}
                 "options" => d.options.push((n, key.trim().to_string(), key_code(rest))),
                 _ => {
                     let Some(key) = key_code(key) else { continue };
                     let words: Vec<String> = rest.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).map(String::from).collect();
                     let actions = if section == "native" { words.iter().map(|w| canonical_action(w)).collect() } else { Vec::new() };
-                    d.binds.push(Bind { line: n, section: section.clone(), key, words, actions });
+                    // Config and the desktop editor keep the last assignment for
+                    // an ordinary key, even across repeated section headers.
+                    let mut b = Bind { line: n, section: section.to_string(), key, words, actions, repeated: false };
+                    if section != "native" {
+                        let index = *first.entry((section, key)).or_insert(d.binds.len());
+                        if index < d.binds.len() {
+                            b.repeated = true;
+                            d.binds[index] = b;
+                            continue;
+                        }
+                    }
+                    d.binds.push(b);
                 }
             }
         }
@@ -129,11 +143,30 @@ fn marks(row: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
     ROWS[row].lines.split_whitespace().filter_map(|l| l.split_once('='))
 }
 
-/// `word` is `mark`; a file from before an action's name was known has its number (`ID_2FE*-1`).
+/// Compare the spellings accepted by Config::parse. Keep the original words
+/// for writing, including timing prefixes, action IDs and group names.
 fn is_word(word: &str, mark: &str) -> bool {
     let word = bare(word);
-    let (name, by) = word.split_at(word.find('*').unwrap_or(word.len()));
-    word == mark || (name.starts_with("ID_") && mark.strip_suffix(by).is_some_and(|m| m == canonical_action(name)))
+    if word == mark {
+        return true;
+    }
+    if mark.starts_with('@') {
+        return word.eq_ignore_ascii_case(mark);
+    }
+    if let Some((kind, want)) = mark.split_once(':') {
+        let Some((prefix, value)) = word.split_once(':') else { return false };
+        return prefix == kind && match kind {
+            "key" => key_code(value).is_some_and(|k| Some(k) == key_code(want)),
+            "weapon" => value.eq_ignore_ascii_case(want) || value.parse::<u8>().is_ok_and(|n| Some(n) == want.parse().ok()),
+            "layer" | "pad" => value.eq_ignore_ascii_case(want),
+            _ => false,
+        };
+    }
+    let (name, value) = word.split_once('*').unwrap_or((word, "1"));
+    let (want, scale) = mark.split_once('*').unwrap_or((mark, "1"));
+    let name = name.trim_start_matches("INPUT_");
+    (name.eq_ignore_ascii_case(want) || (name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("ID_")) && canonical_action(name) == want))
+        && (value == scale || value.parse::<f32>().is_ok_and(|n| Some(n) == scale.parse().ok()))
 }
 
 fn is_marked(doc: &Doc, b: &Bind, mark: &str) -> bool {
@@ -157,13 +190,23 @@ fn key_source(doc: &Doc, row: usize) -> (Option<u16>, bool) {
         .filter(|(_, m)| *m != "~" && !m.starts_with('!'))
         .find_map(|(s, m)| doc.section(s).find(|(_, b)| is_marked(doc, b, m)).map(|(_, b)| b.key));
     if key.is_none() && !r.option.is_empty() {
-        key = doc.option(r.option).and_then(|o| o.2);
+        // Older files predate the meter. Omission keeps its runtime key,
+        // whereas an explicit empty assignment disables it.
+        key = match doc.option(r.option) {
+            Some(o) => o.2,
+            None if r.option == "pressure_key" => crate::config::Config::default().pressure_key,
+            None => None,
+        };
     }
     (key, false)
 }
 
 fn place(doc: &Doc, row: usize) -> Place {
-    let mut p = Place { key: key_source(doc, row).0, ..Place::default() };
+    place_at(doc, row, key_source(doc, row).0)
+}
+
+fn place_at(doc: &Doc, row: usize, key: Option<u16>) -> Place {
+    let mut p = Place { key, ..Place::default() };
     let Some(key) = p.key else { return p };
     for (section, mark) in marks(row) {
         let (dropped, mark) = mark.strip_prefix('!').map_or((false, mark), |m| (true, m));
@@ -207,12 +250,28 @@ pub fn adds_extra_alias(before: &[Option<u16>], text: &str) -> bool {
 pub fn page_keys(text: &str, stock: &str) -> (Vec<Option<u16>>, Vec<bool>) {
     let doc = Doc::new(text);
     let mut from = None;
-    (0..ROWS.len()).map(|r| {
+    let (keys, mut app): (Vec<_>, Vec<_>) = (0..ROWS.len()).map(|r| {
         let (key, native) = key_source(&doc, r);
         let adds_native = key.is_none() && !ROWS[r].native.is_empty()
             && key_source(from.get_or_insert_with(|| Doc::new(stock)), r).1;
         (key, native || adds_native || legacy_pad_row(r) || (key.is_none() && extra_alias(r)))
-    }).unzip()
+    }).unzip();
+    // A single custom line can belong to two distinct rows. Moving either
+    // would move the other without mentioning it in the confirmation.
+    let mut owner = alloc::vec![None; doc.binds.len()];
+    for (r, &key) in keys.iter().enumerate() {
+        let p = place_at(&doc, r, key);
+        app[r] |= p.lines.iter().chain(&p.dropped).any(|&i| doc.binds[i].repeated);
+        for i in p.lines {
+            if let Some(other) = owner[i].replace(r) {
+                if other != r {
+                    app[r] = true;
+                    app[other] = true;
+                }
+            }
+        }
+    }
+    (keys, app)
 }
 
 /// What picking a key for a function comes to.
@@ -261,22 +320,54 @@ pub fn plan(text: &str, stock: &[Option<u16>], row: usize, key: u16) -> Plan {
             }
         }
     }
+    // An empty override is moved or removed alongside its parent.
+    if doc.binds.iter().any(|b| b.repeated && b.words.is_empty()
+        && moves.iter().any(|&(r, to)| to == b.key || places[r].key == Some(b.key)))
+    {
+        return Plan::Taken("multiple lines in truekeys.ini".to_string());
+    }
     let owned: BTreeSet<usize> = places.iter().flat_map(|p| p.lines.iter().chain(&p.dropped).copied()).collect();
+    // Check the runtime's effective bindings. A legacy keybind option
+    // replaces earlier [native] lines, while later ones still count.
+    let settings = crate::config::Config::parse(text).0;
     for &(mover, to) in &moves {
         let when = ROWS[mover].when;
+        // Some options have no row, or can differ from the native key.
+        if when & table::AIR != 0 && settings.mouse.plane_steer && settings.plane_look_key == Some(to) {
+            return Plan::Taken("looking around in a plane".to_string());
+        }
+        if when & table::MINI != 0 && settings.mouse.arcade_fire_key == Some(to) {
+            return Plan::Taken("shooting in arcade games".to_string());
+        }
+        if when & (table::FOOT | table::AIM) != 0 && settings.aim_key == Some(to)
+            && !moves.iter().any(|&(r, _)| ROWS[r].option == "aim_key")
+        {
+            return Plan::Taken("the aim layer".to_string());
+        }
         // The mouse wheel only does what the wheel does in the stock file: steps, never held.
         if wheel(to) && !stock[mover].is_some_and(wheel) && !ROWS[mover].lines.starts_with("foot=weapon:") {
             return Plan::Taken("the mouse wheel's functions".to_string());
         }
+        // The desktop editor can split a row across several physical keys.
+        // The swap above already accounted for the key shown on the page.
+        let reserved = |raw: &str| {
+            let action = canonical_action(raw.strip_suffix(['+', '-']).unwrap_or(raw));
+            let has = |words: &str| words.split_whitespace().any(|w| w == action || (w.starts_with("ID_") && canonical_action(w) == action));
+            if let Some(&(bits, _)) = FIXED.iter().find(|(_, words)| has(words)) {
+                return (bits == 0 || bits & when != 0).then_some(if bits == 0 { "the game itself" }
+                    else if bits & table::MENU != 0 { "the menus" } else { "the open weapon wheel" });
+            }
+            let Some((r, owner)) = ROWS.iter().enumerate().find(|(_, r)| has(r.native)) else {
+                return Some("a custom native binding");
+            };
+            (places[r].key != Some(to) && owner.when & when != 0 && !stock[mover].is_some_and(|k| stock[r] == Some(k))).then_some(owner.name)
+        };
+        if let Some(name) = settings.keybind.iter().filter(|(_, k)| *k == to).find_map(|(word, _)| reserved(word)) {
+            return Plan::Taken(name.to_string());
+        }
         for (i, b) in doc.binds.iter().enumerate().filter(|(_, b)| b.key == to) {
             if b.section != "native" && !b.words.is_empty() && !owned.contains(&i) && section_when(&b.section) & when != 0 {
                 return Plan::Taken(section_name(&b.section).to_string());
-            }
-            if b.section == "native" {
-                let fixed = |w: &String| FIXED.iter().any(|(t, words)| t & when != 0 && words.split_whitespace().any(|x| canonical_action(x) == canonical_action(w)));
-                if b.words.iter().any(fixed) {
-                    return Plan::Taken(if when & table::MENU != 0 { "the menus" } else { "the open weapon wheel" }.to_string());
-                }
             }
         }
     }
@@ -417,7 +508,7 @@ pub fn apply(text: &str, stock: &str, moves: &[(usize, u16)]) -> String {
     let mut new: String = out.into_iter().flatten().collect();
     // A function the file had nothing for: the stock file's lines.
     for &(r, to) in moves {
-        if places[r].key.is_none() {
+        if places[r].key.is_none() || (ROWS[r].option == "pressure_key" && doc.option(ROWS[r].option).is_none()) {
             new = add(&new, stock, r, to, ending);
         }
     }
@@ -502,7 +593,7 @@ fn hide(text: &str, touched: &[u16], ending: &str) -> String {
     let mut new = text.to_string();
     let mut added = BTreeSet::new();
     for &(section, mark, inside) in HIDDEN_IN {
-        let key = doc.section(section).find(|(_, b)| b.words.iter().any(|w| bare(w) == mark)).map(|(_, b)| b.key);
+        let key = doc.section(section).find(|(_, b)| b.words.iter().any(|w| is_word(w, mark))).map(|(_, b)| b.key);
         let Some(key) = key.filter(|k| touched.contains(k)) else { continue };
         for &child in inside {
             if doc.parents.iter().any(|(s, _)| s == child) && !doc.section(child).any(|(_, b)| b.key == key) && added.insert((child, key)) {

@@ -858,7 +858,7 @@ impl Driver {
                 if let Some(&(other, _)) = m.iter().find(|(i, _)| self.app_only[*i]) {
                     ui.ask(Ask {
                         about: About::Taken(row),
-                        title: if rebind::legacy_pad_row(other) { "Change these keys in the app" } else { "This swap would move a native key" },
+                        title: if ROWS[other].native.is_empty() { "Change these keys in the app" } else { "This swap would move a native key" },
                         body: format!("Using {} would also change \"{}\". Choose another key, or close the game and use Bindings in the truekeys app.", name(key), full_name(other, Some(row))),
                         yes: "Choose Another Key",
                         no: "Cancel",
@@ -1054,7 +1054,12 @@ impl Driver {
             ui.note(format!("KEYMENU answer: {}", if yes { "yes" } else { "no" }));
             self.wait.answered(now);
             match about {
-                About::Swap(m) if yes => return Some(self.moved(&m)),
+                About::Swap(m) if yes => {
+                    if m.iter().all(|&(r, _)| self.can_edit(r)) {
+                        return Some(self.moved(&m));
+                    }
+                    ui.needs_app(self.native_mismatch);
+                }
                 About::Taken(row) if yes => self.listen(ui, row, now, name),
                 About::AllKeys if yes => {
                     let Some(text) = self.restored_keys() else {

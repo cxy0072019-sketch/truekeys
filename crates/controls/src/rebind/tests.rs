@@ -330,6 +330,25 @@ fn many_changes_in_a_row() {
     });
 }
 
+#[test]
+fn a_split_native_control_reserves_its_other_key_in_the_same_state() {
+    let stock = keys(STOCK);
+    let unarmed = row_named(1, "Unarmed");
+    let other = row_named(3, "Roll Left");
+    let primary = stock[row_named(0, "Enter Vehicle / Swap Weapon")].unwrap();
+    let target = stock[row_named(1, "Melee Weapon")].unwrap();
+    let first = key_name(primary);
+    let second = key_name(target);
+    let split = format!("[native]\n{first} = ENTER\n{second} = QUICK_SWAP_WEAPON\n");
+    let legacy = format!("[options]\nkeybind = ENTER:{first} QUICK_SWAP_WEAPON:{second}\n");
+    for text in [split, legacy] {
+        assert!(matches!(plan(&text, &stock, unarmed, target), Plan::Taken(_)));
+        assert!(matches!(plan(&text, &stock, other, target), Plan::Move(_)));
+    }
+    let axis = format!("[native]\n{second} = MOVE_LR-\n");
+    assert!(matches!(plan(&axis, &stock, unarmed, target), Plan::Taken(_)));
+}
+
 /// Every binding of the stock file belongs to a function of the page, or is known to stay.
 #[test]
 fn the_page_has_every_stock_binding() {
@@ -390,6 +409,27 @@ fn what_the_first_trial_got_wrong() {
     let split = stock_text.replace("CapsLock = SPECIAL_ABILITY", "Mouse5 = SPECIAL_ABILITY");
     let new = apply(&split, stock_text, &[(focus, code("F5"))]);
     assert!(new.contains("\nF5 = SPECIAL_ABILITY\n") && new.contains("\nF5 = key:F14 "));
+}
+
+#[test]
+fn options_outside_the_page_keep_their_keys_in_the_states_that_use_them() {
+    let stock = keys(STOCK);
+    let roll = row_named(3, "Roll Left");
+    let walk = row_named(0, "Move Forward");
+    let overlay = row_named(5, "Free the Mouse Cursor");
+    let to = stock[row_named(1, "Melee Weapon")].unwrap();
+    let key = key_name(to);
+    let plane = format!("[options]\nplane_look_key = {key}\n[mouse]\nplane_steer = on\n");
+    let arcade = format!("[mouse]\narcade_fire_key = {key}\n");
+    let aim = format!("[native]\n{} = AIM\n[options]\naim_key = {key}\n", key_name(stock[row_named(1, "Aim")].unwrap()));
+    for text in [&plane, &arcade, &aim] {
+        assert!(matches!(plan(text, &stock, overlay, to), Plan::Taken(_)));
+    }
+    assert!(matches!(plan(&plane, &stock, roll, to), Plan::Taken(_)));
+    assert!(matches!(plan(&plane.replace(" = on", " = off"), &stock, roll, to), Plan::Move(_)));
+    assert!(matches!(plan(&plane, &stock, walk, to), Plan::Move(_)));
+    assert!(matches!(plan(&arcade, &stock, roll, to), Plan::Move(_)));
+    assert!(matches!(plan(&aim, &stock, roll, to), Plan::Move(_)));
 }
 
 #[test]
@@ -512,4 +552,36 @@ fn last_options_press_is_the_one_shown_changed_and_cleared() {
     assert_eq!(Config::parse(&changed).0.overlay_key, Some(code("F10")));
     let cleared = cleared(&changed, free).unwrap();
     assert_eq!(Config::parse(&cleared).0.overlay_key, None);
+}
+
+#[test]
+fn a_remap_recognises_the_players_spelling_without_changing_it() {
+    let text = plain().replacen(" = @LS_UP", " = @ls_up", 1)
+        .replacen(" = weapon:prev", " = weapon:PREV", 1)
+        .replacen(" = VEH_SELECT_PREV_WEAPON", " = INPUT_veh_select_prev_weapon*1.0", 1);
+    let cfg = Config::parse(&text).0;
+    let free = crate::keymenu::candidates().find(|&k| k != ESC && !cfg.keys().contains(&k)).unwrap();
+    let stock = keys(STOCK);
+    for (tab, name, state, spelling) in [
+        (0, "Move Forward", "foot", "@ls_up"),
+        (1, "Previous Weapon", "foot", "weapon:PREV"),
+        (2, "Previous Weapon", "car", "INPUT_veh_select_prev_weapon*1.0"),
+    ] {
+        let r = row_named(tab, name);
+        let old = stock[r].unwrap();
+        assert_eq!(keys(&text)[r], Some(old));
+        let Plan::Move(m) = plan(&text, &stock, r, free) else { panic!("{name}") };
+        let saved = apply(&text, STOCK, &m);
+        assert!(saved.contains(&format!("{} = {spelling}", key_name(free))));
+        let (after, notes) = Config::parse(&saved);
+        assert!(notes.is_empty(), "{notes:?}");
+        let chain = after.chain(state, false);
+        assert_eq!(after.lookup(&chain, free), cfg.lookup(&cfg.chain(state, false), old));
+        assert!(after.lookup(&chain, old).is_none());
+    }
+    assert!(is_word("tap:key:f19", "key:F19"));
+    assert!(is_word("toggle:layer:RADIO", "layer:radio"));
+    assert!(!is_word("KEY:F19", "key:F19"));
+    assert!(!is_word("MOVE_UD*0.01", "MOVE_UD"));
+    assert!(!is_word("MOVE_UD*-1", "MOVE_UD"));
 }

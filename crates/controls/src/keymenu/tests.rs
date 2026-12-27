@@ -606,6 +606,37 @@ fn restoring_one_and_all() {
 }
 
 #[test]
+fn missing_pressure_key_keeps_its_runtime_default_until_explicitly_cleared() {
+    let pressure = row(5, "Pressure Meter");
+    let overlay = row(5, "Free the Mouse Cursor");
+    let implicit = Config::default().pressure_key.unwrap();
+    let empty = "[options]\npressure_key =\n";
+    let mut disabled = Pc::new(empty, US);
+    assert_eq!(disabled.d.keys[pressure], None);
+    disabled.accept(overlay);
+    disabled.press(implicit);
+    assert_eq!(disabled.writes, 1);
+    assert_eq!(Config::parse(&disabled.file).0.pressure_key, None);
+
+    let old = "[options]\nlog = off\n";
+    let mut p = Pc::new(old, US);
+    p.accept(overlay);
+    p.press(implicit);
+    assert_eq!(p.writes, 0, "the overlay stole the implicit pressure control");
+    assert_eq!(p.d.keys[pressure], Some(implicit));
+    assert_eq!(p.alert.unwrap().about, About::Taken(overlay));
+
+    let mut p = Pc::new(old, US);
+    let to = rebind::keys(STOCK)[row(1, "Melee Weapon")].unwrap();
+    p.accept(pressure);
+    p.press(to);
+    assert_eq!(p.writes, 1);
+    assert_eq!(Config::parse(&p.file).0.pressure_key, Some(to));
+    assert_eq!(p.d.keys[pressure], Some(to));
+    assert!(p.file.contains("log = off"));
+}
+
+#[test]
 fn a_function_that_ships_without_a_key_goes_back_to_none() {
     let mut p = Pc::stock();
     let r = ROWS.iter().position(|r| r.option == "overlay_key").unwrap();
@@ -1319,4 +1350,46 @@ fn a_missing_extra_key_cannot_return_through_add_swap_or_reset() {
         assert_eq!(existing.writes, 1);
         assert_eq!(existing.d.keys[r], Some(code("F8")));
     }
+}
+
+#[test]
+fn repeated_keys_and_shared_lines_do_not_move_hidden_or_unconfirmed_actions() {
+    let (slot, other) = (row(1, "Unarmed"), row(1, "Melee Weapon"));
+    let stock = rebind::keys(STOCK);
+    let old = stock[slot].unwrap();
+    let to = stock[other].unwrap();
+    let k = key_name(old);
+    for file in [
+        format!("[foot]\n{k} = weapon:1\n[foot]\n{k} = weapon:1   # active\n"),
+        format!("[foot]\n{k} = weapon:2\n{k} = weapon:1   # active\n"),
+        format!("[foot]\n{k} = weapon:1 weapon:2\n"),
+    ] {
+        let mut p = Pc::new(&file, US);
+        assert_eq!(p.d.keys[slot], Some(old));
+        if !file.contains("weapon:1 weapon:2") {
+            assert_eq!(p.d.keys[other], None);
+        }
+        p.accept(slot);
+        expect_closed(&p, &file);
+        p.answer(true);
+        p.ui.answers.push((About::Swap(vec![(slot, to)]), true));
+        p.run(3);
+        expect_closed(&p, &file);
+        p.answer(true);
+        p.settle();
+        p.accept(row(1, "Handgun"));
+        p.press(to);
+        assert_eq!(p.writes, 1);
+        assert!(p.file.starts_with(&file));
+    }
+}
+
+#[test]
+fn a_repeated_empty_override_cannot_reveal_a_hidden_key() {
+    let slot = row(1, "Unarmed");
+    let stock = rebind::keys(STOCK);
+    let from = stock[slot].unwrap();
+    let to = stock[row(1, "Melee Weapon")].unwrap();
+    let file = format!("[foot]\n{} = weapon:1\n[aim]\n{0} = JUMP\n{0} =\n", key_name(from));
+    assert!(matches!(rebind::plan(&file, &stock, slot, to), Plan::Taken(_)));
 }
