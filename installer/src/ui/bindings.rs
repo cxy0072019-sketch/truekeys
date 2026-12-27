@@ -400,7 +400,7 @@ impl BindingsTab {
     /// Reads a shared preset file and opens the import dialog for it.
     pub fn open_import(&mut self, path: &std::path::Path, shared: &mut Shared) {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(raw) = crate::app::files::read_text(path) else {
+        let Ok(raw) = crate::app::files::read_checked(path) else {
             shared.toast(format!("Couldn't read {}.", path.display()), false);
             return;
         };
@@ -1489,7 +1489,7 @@ impl BindingsTab {
                     }
                     if ui.button("Open…").clicked() {
                         if let Some(path) = rfd::FileDialog::new().add_filter("truekeys.ini", &["ini", "txt"]).pick_file() {
-                            match crate::app::files::read_text(&path) {
+                            match crate::app::files::read_checked(&path).ok() {
                                 Some(t) => {
                                     ed.set_text(t);
                                     shared.toast("Opened: review it on the Bindings tab, then Save.", true);

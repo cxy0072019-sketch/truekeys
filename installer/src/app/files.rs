@@ -30,7 +30,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// Read at most one byte past the limit. Before replacing a file we must distinguish
 /// an absent file from a read error or a partial document.
-pub fn read_checked(path: &Path) -> std::io::Result<String> {
+fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
     const MAX: usize = 4 << 20;
     let mut bytes = Vec::new();
@@ -38,10 +38,21 @@ pub fn read_checked(path: &Path) -> std::io::Result<String> {
     if bytes.len() > MAX {
         return Err(Error::new(ErrorKind::InvalidData, "file exceeds 4 MiB"));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
-/// Read-only callers can treat missing and unreadable files alike.
+/// A save, restore or preset import must never write replacement characters
+/// over a file we cannot decode. Embedded NULs can indicate UTF-16.
+pub fn read_checked(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    let bytes = read_bytes(path)?;
+    if bytes.contains(&0) {
+        return Err(Error::new(ErrorKind::InvalidData, "expected UTF-8 without NUL bytes"));
+    }
+    String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+}
+
+/// Read-only previews can still show as much of an old file as possible.
 pub fn read_text(path: &Path) -> Option<String> {
-    read_checked(path).ok()
+    Some(String::from_utf8_lossy(&read_bytes(path).ok()?).into_owned())
 }

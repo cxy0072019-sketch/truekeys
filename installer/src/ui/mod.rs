@@ -140,7 +140,7 @@ impl Shared {
         if self.settings.pending_label.is_empty() {
             return None;
         }
-        files::read_text(&engine::pending_path(&self.data_dir))
+        files::read_checked(&engine::pending_path(&self.data_dir)).ok()
     }
 
     /// When the game has closed (or at start-up with it closed), writes what was waiting.
@@ -198,7 +198,7 @@ impl Shared {
     /// Puts back the newest backup (the file as it was before the last change).
     pub fn restore_latest(&mut self) {
         match backups::list(&self.backups_dir()).first() {
-            Some(b) => match files::read_text(&b.path) {
+            Some(b) => match files::read_checked(&b.path).ok() {
                 Some(text) => self.apply(text, "Last backup", None),
                 None => self.toast("Couldn't read the newest backup.", false),
             },

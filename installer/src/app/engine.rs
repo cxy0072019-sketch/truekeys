@@ -221,6 +221,28 @@ mod tests {
     }
 
     #[test]
+    fn undecodable_files_are_preview_only_and_never_overwritten() {
+        let (d, mut req) = setup("invalid-encoding");
+        let path = req.folder.join("truekeys.ini");
+        req.text = NEW.into();
+        for bytes in [b"[options]\nvodka = on\n# \xff\n".as_slice(), b"[\0f\0o\0o\0t\0]\0"] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(crate::app::files::read_text(&path).is_some());
+            for preset in [true, false] {
+                req.preset = preset;
+                let out = apply(&req);
+                assert!(out.error.is_some() && !out.changed && out.staged.is_none());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                assert!(backups::list(&req.backups_dir).is_empty());
+            }
+        }
+        let valid = format!("\u{feff}# 预设 – edição\r\n{OLD}");
+        std::fs::write(&path, &valid).unwrap();
+        assert_eq!(read_checked(&path).unwrap(), valid);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn missing_live_ini_cannot_be_used_to_plan_a_native_swap() {
         let (d, mut req) = setup("missing");
         let path = req.folder.join("truekeys.ini");
