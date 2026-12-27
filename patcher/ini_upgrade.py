@@ -48,14 +48,24 @@ def entry(line):
 
 def parse(text):
     """Sections in file order; lines before the first header go in a section named ''."""
-    sections = [Section('', None)]
+    current = Section('', None)
+    sections = {'': current}
     for line in text.splitlines():
         m = HEADER.match(line)
         if m:
-            sections.append(Section(m.group(1).strip().lower(), line))
+            # The game appends bindings in file order. The last header sets the parent.
+            name = m.group(1).strip().lower()
+            current = sections.setdefault(name, Section(name, line))
+            current.header = line
         else:
-            sections[-1].lines.append(line)
-    return sections
+            current.lines.append(line)
+    return list(sections.values())
+
+
+def parent(section):
+    if section and section.header:
+        return HEADER.match(section.header).group(2)
+    return None
 
 
 def by_name(sections):
@@ -91,9 +101,10 @@ def merge(user_text, base_text, new_text):
     kept = []
     out = []
     for sec in new:
-        if sec.header is not None:
-            out.append(sec.header)
         u, b = su.get(sec.name), sb.get(sec.name)
+        source = u if u and parent(u) != parent(b) else sec
+        if source.header is not None:
+            out.append(source.header)
         keys = set()
         if u is not None:
             keys = changed_keys(u, b if b is not None else Section(sec.name, None))
@@ -174,7 +185,9 @@ def upgrade(ini_path, new_text, previous_dir, dry_run=False, say=print):
     defaults = load_defaults(previous_dir, new_text)
     name, base_text = max(defaults, key=lambda d: common(user, parse(d[1])))
     merged, kept = merge(user_text, base_text, new_text)
-    if same_bindings(parse(merged), user) and name == 'current':
+    # A previous default can differ from the current one only in its comments.
+    current = name == 'current' or same_bindings(parse(base_text), new)
+    if merged == user_text or (current and same_bindings(parse(merged), user)):
         say(f'{ini_path}: your changes are all there is to keep; nothing to add')
         return 'current'
     say(f'{ini_path}: started from default {name}; '

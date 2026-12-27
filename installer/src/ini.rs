@@ -63,13 +63,25 @@ impl Section {
 
 fn parse(text: &str) -> Vec<Section> {
     let mut out = vec![Section { name: String::new(), header: None, lines: Vec::new() }];
+    let mut current = 0;
     for line in text.lines() {
-        match header_name(line) {
-            Some(name) => out.push(Section { name, header: Some(line.to_string()), lines: Vec::new() }),
-            None => out.last_mut().expect("one section").lines.push(line.to_string()),
+        if let Some(name) = header_name(line) {
+            // The game appends bindings in file order. The last header sets the parent.
+            current = out.iter().position(|s| s.name == name).unwrap_or_else(|| {
+                out.push(Section { name, header: None, lines: Vec::new() });
+                out.len() - 1
+            });
+            out[current].header = Some(line.to_string());
+        } else {
+            out[current].lines.push(line.to_string());
         }
     }
     out
+}
+
+fn parent(s: Option<&Section>) -> Option<&str> {
+    let header = s?.header.as_deref()?.split_once(']')?.0;
+    Some(header.split_once(':')?.1.trim())
 }
 
 fn find<'a>(sections: &'a [Section], name: &str) -> Option<&'a Section> {
@@ -134,11 +146,13 @@ pub fn merge(user_text: &str, base_text: &str, new_text: &str) -> (String, Vec<(
     let mut kept = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for sec in &new {
-        if let Some(h) = &sec.header {
+        let u = find(&user, &sec.name);
+        let b = find(&base, &sec.name);
+        let source = u.filter(|_| parent(u) != parent(b)).unwrap_or(sec);
+        if let Some(h) = &source.header {
             out.push(h.clone());
         }
-        let u = find(&user, &sec.name);
-        let keys = u.map(|u| changed_keys(u, find(&base, &sec.name))).unwrap_or_default();
+        let keys = u.map(|u| changed_keys(u, b)).unwrap_or_default();
         let mut lines = sec.lines.clone();
         // Trailing blank lines stay at the section's end, after anything appended.
         let mut tail = Vec::new();
@@ -219,7 +233,10 @@ pub fn upgrade(user_text: &str, new_text: &str, previous: &[(&str, &str)]) -> Ou
         }
     }
     let (text, kept) = merge(user_text, best.1, new_text);
-    if best.0 == "current" && same_bindings(&parse(&text), &user) {
+    // An earlier default can tie with the current one when only comments changed.
+    // Avoid overwriting personal notes and adding a backup on every reinstall.
+    let current = best.0 == "current" || same_bindings(&parse(best.1), &new);
+    if text == user_text || (current && same_bindings(&parse(&text), &user)) {
         return Outcome::Current;
     }
     Outcome::Upgraded { text, from: best.0.to_string(), kept }
@@ -269,6 +286,38 @@ mod tests {
         assert_ne!(lines.len(), first().split_inclusive('\n').count());
         let Outcome::Upgraded { text, .. } = run(&lines.concat()) else { panic!("not upgraded") };
         assert!(!bindings(&text, "foot").iter().any(|(k, _)| k == "Mouse3"));
+    }
+
+    #[test]
+    fn a_custom_file_is_not_rewritten_on_a_comment_only_default_tie() {
+        let prior = "# earlier\n[foot]\nF5 = JUMP\n";
+        let new = "# current\n[foot]\nF5 = JUMP\n";
+        let user = "# mine\n[foot]\nF5 = JUMP\nF6 = COVER\n";
+        assert_eq!(upgrade(user, new, &[("earlier", prior)]), Outcome::Current);
+    }
+
+    #[test]
+    fn repeated_sections_keep_keys_from_both_blocks() {
+        let first_block = first().replacen("\n[foot]\n", "\n[foot]\nF5 = LOOK_BEHIND   # mine\n", 1);
+        let user = format!("{first_block}\n[foot : -]\nF6 = JUMP  # added later\n[native]\nF7 = COVER\n[options]\nvodka = on\n");
+        let Outcome::Upgraded { text, .. } = run(&user) else { panic!("not upgraded") };
+        for line in ["F5 = LOOK_BEHIND   # mine", "F6 = JUMP  # added later", "F7 = COVER", "vodka = on"] {
+            assert_eq!(text.lines().filter(|s| *s == line).count(), 1, "{line}");
+        }
+        assert!(text.contains("[foot : -]"), "preserve the user's last parent");
+        assert!(text.contains("[radio : -]"), "still bring in new defaults");
+        assert_eq!(run(&text), Outcome::Current);
+    }
+
+    #[test]
+    fn repeated_keys_keep_their_order_across_sections() {
+        let user = "[menu]\nEnter = FRONTEND_ACCEPT\n[mouse]\nsensitivity = 1\n[menu]\nEnter = MAP_MENU_ACCEPT\n";
+        let base = "[menu]\nEnter = FRONTEND_ACCEPT\n";
+        let new = "[menu]\nEnter = GAME_MENU_ACCEPT\n[mouse]\nsensitivity = 1\n";
+        let (merged, _) = merge(user, base, new);
+        assert!(merged.contains("Enter = FRONTEND_ACCEPT\nEnter = MAP_MENU_ACCEPT\n"), "{merged}");
+        assert!(!merged.contains("Enter = GAME_MENU_ACCEPT"));
+        assert!(!same_bindings_text(user, &format!("{base}[mouse]\nsensitivity = 1\n")));
     }
 
     #[test]
