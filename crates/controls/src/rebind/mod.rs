@@ -336,7 +336,11 @@ pub fn plan(text: &str, stock: &[Option<u16>], row: usize, key: u16) -> Plan {
         if when & table::AIR != 0 && settings.mouse.plane_steer && settings.plane_look_key == Some(to) {
             return Plan::Taken("looking around in a plane".to_string());
         }
-        if when & table::MINI != 0 && settings.mouse.arcade_fire_key == Some(to) {
+        // The stock firing actions share one key across arcade games.
+        // Putting that row back must not free the key for any other row.
+        if when & table::MINI != 0 && settings.mouse.arcade_fire_key == Some(to)
+            && !(stock[mover] == Some(to) && ROWS[mover].native.split_whitespace().any(|w| w == "MINIGAME_ARCADE_HUNTER_SHOOT"))
+        {
             return Plan::Taken("shooting in arcade games".to_string());
         }
         if when & (table::FOOT | table::AIM) != 0 && settings.aim_key == Some(to)

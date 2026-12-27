@@ -585,3 +585,28 @@ fn a_remap_recognises_the_players_spelling_without_changing_it() {
     assert!(!is_word("MOVE_UD*0.01", "MOVE_UD"));
     assert!(!is_word("MOVE_UD*-1", "MOVE_UD"));
 }
+
+#[test]
+fn the_arcade_fire_key_allows_only_its_stock_minigame_partner_back() {
+    let right = row_named(5, "Right Hand");
+    let left = row_named(5, "Left Hand");
+    let page = row_named(4, "Next Page / Zoom In");
+    let tab = ROWS.iter().position(|r| r.lines == "map=>FRONTEND_RB").unwrap();
+    for text in [plain(), stock_for(STOCK, &AZERTY)] {
+        let stock = keys(&text);
+        let fire = Config::parse(&text).0.mouse.arcade_fire_key.unwrap();
+        assert_eq!(stock[right], Some(fire));
+        for other in [page, tab] {
+            let to = stock[other].unwrap();
+            assert!(check("arcade fire", &text, &text, &stock, right, to).is_some());
+            // A player's separate fire key is still occupied.
+            let custom = with_mouse(&text, "arcade_fire_key", &key_name(to));
+            assert!(matches!(plan(&custom, &stock, right, to), Plan::Taken(_)));
+        }
+        // An indirect swap must not put a different minigame control on fire.
+        assert!(matches!(plan(&text, &stock, right, stock[left].unwrap()), Plan::Taken(_)));
+        let away = apply(&text, &text, &[(right, stock[page].unwrap())]);
+        let axis = format!("{away}\n[native]\n{} = MOVE_LR-\n", key_name(fire));
+        assert!(matches!(plan(&axis, &stock, right, fire), Plan::Taken(_)));
+    }
+}
