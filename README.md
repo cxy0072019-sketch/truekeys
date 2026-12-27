@@ -56,14 +56,16 @@ Without a window: `truekeys --install <game folder>` (also `--uninstall`, `--sta
 ### Changing your keys
 
 **In the game:** open the pause menu and pick **Key Bindings**, the last row. Keys marked **(App)**
-need the **Bindings** tab in the truekeys app with the game closed. For any other row, click it or
-press Accept, then press the new key or mouse button. Esc cancels. If the key is taken, you can
-confirm a swap. If that would move a native binding, the page names the conflict and lets you
-choose another key. The Mouse tab has the sensitivities. Changes take effect immediately.
+need the **Bindings** tab in the truekeys app with the game closed. These include native actions
+and custom lines shared by multiple rows. For other rows, click or press Accept, release that
+button, then press and release the new key or mouse button. Esc cancels. After 15 seconds the
+prompt times out without saving. If the key is taken, review the proposed swap or choose another
+key. A swap involving an **(App)** row stays in the app. The Mouse tab has the sensitivities.
 
 Use the game's Restore buttons for one setting or all of them. Restoring all keys keeps the
 original `[native]` section, including its comments. If the section is missing, repeated, or has
-different bindings from the defaults, close the game and use the app. A blocked reset saves nothing.
+different bindings from the defaults, close the game and use the app. A reset that would restore
+a removed secondary shortcut can also require the app. A blocked reset saves nothing.
 Restoring all keys or mouse settings saves the old file as `truekeys.ini.before-restore` first,
 then `truekeys.ini.before-<n>` on later resets.
 The page can read older encodings. Save the file as UTF-8 before editing it in the game.
