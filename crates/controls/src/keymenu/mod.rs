@@ -1,7 +1,7 @@
 //! The key page: a "Key Bindings" row in the pause menu that opens a page of the game's own
 //! Settings rows, one per function, its key on the right. Accept on an editable row asks for a key with the
 //! game's own alert; a key that is taken can be swapped; the choice goes into truekeys.ini and
-//! counts at once. Native bindings need the app with the game closed.
+//! counts at once. Native and legacy controller bindings need the app with the game closed.
 //!
 //! What is here has no game in it: what the page shows ([`groups`], [`Labels`]), the questions
 //! ([`Ui`]) and what an answer does to the file ([`Driver`]). `game` puts it on the game's screen,
@@ -438,11 +438,11 @@ impl Ui {
         self.close = true;
     }
     fn needs_app(&mut self, changed_on_disk: bool) {
-        self.note("KEYMENU native bindings need the app with the game closed".to_string());
+        self.note("KEYMENU protected bindings need the app with the game closed".to_string());
         let (title, body) = if changed_on_disk {
             ("Bindings changed on disk", "truekeys.ini has different native bindings. Close the game and review the Bindings tab in the truekeys app.")
         } else {
-            ("Change native keys in the app", "Nothing was saved. Close the game and use the Bindings tab in the truekeys app to make this change.")
+            ("Change these keys in the app", "Nothing was saved. Close the game and use the Bindings tab in the truekeys app to make this change.")
         };
         self.ask(Ask {
             about: About::Told,
@@ -575,7 +575,7 @@ pub struct Wait {
 const ESC: u16 = 0x1B;
 /// No key for this long: as Esc.
 const GIVE_UP_MS: u64 = 15_000;
-/// A key still down after this long counts as let go.
+/// Limit how long a stuck button can block input after answering a question.
 const HELD_MS: u64 = 1_500;
 /// The game gets nothing for this long after the answer: its actions keep the last presses with
 /// their times, and an Esc just let go would still close the menu.
@@ -617,9 +617,19 @@ impl Wait {
             }
         }
         let row = self.row?;
+        // Esc can still cancel while the opening click or a candidate is held.
+        if !matches!(self.heard, Some((ESC, _))) && down(Some(ESC)).is_some() {
+            self.heard = Some((ESC, now));
+        }
         if let Some((key, at)) = self.heard {
-            if down(Some(key)).is_some() && now.saturating_sub(at) < HELD_MS {
-                return None;
+            if down(Some(key)).is_some() {
+                // A long hold is not a release. In particular, saving a new
+                // overlay key while it is down would immediately toggle it.
+                if now.saturating_sub(at) < GIVE_UP_MS {
+                    return None;
+                }
+                self.stop(now);
+                return Some(Outcome::Cancelled(row));
             }
             self.stop(now);
             return Some(if key == ESC { Outcome::Cancelled(row) } else { Outcome::Key(row, key) });
@@ -667,6 +677,9 @@ pub struct Labels {
 #[derive(Default)]
 pub struct Driver {
     wait: Wait,
+    /// A release is provisional until the page draws again. The last visible
+    /// frame can be recent even though the player has left the menu.
+    picked: Option<(usize, u16, u64)>,
     text: String,
     mouse: Mouse,
     /// The stock file for the player's keyboard, and its keys and mouse settings.
@@ -675,7 +688,7 @@ pub struct Driver {
     stock_mouse: Mouse,
     letters: [u8; 26],
     keys: Vec<Option<u16>>,
-    /// Moving this row alone would change a native binding.
+    /// This row must be edited in the app with the game closed.
     app_only: Vec<bool>,
     /// Settings on their way into the file, and since when nothing more came.
     pending: Vec<(Item, i32)>,
@@ -698,6 +711,9 @@ const STOCK: &str = include_str!("../../../../config/truekeys.ini");
 // Order matters for multiple sources on one action. Never split an edit between live and deferred parts.
 fn same_native(a: &Config, b: &Config) -> bool {
     a.keybind == b.keybind && a.rebind == b.rebind && a.rebind_copy == b.rebind_copy
+        // The grate has a native source too. Claiming or freeing its spare in
+        // another section would remove or install a mapping during play.
+        && (a.keybind.is_empty() || crate::grate::available(a, &a.keys()) == crate::grate::available(b, &b.keys()))
 }
 
 // A later [options] keybind can mask edits to [native]. Keep each complete
@@ -720,6 +736,27 @@ fn native_sections(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 
 fn native_lines(text: &str) -> impl Iterator<Item = &str> {
     native_sections(text).map(|span| &text[span])
+}
+
+// Keep the old controller lines byte for byte, including duplicates and
+// comments. A reset must not add them to a file that never used them.
+fn pad_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut section = "";
+    text.strip_prefix('\u{feff}').unwrap_or(text).split_inclusive('\n').filter_map(move |raw| {
+        let line = raw.split('#').next()?.trim();
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = header;
+            return None;
+        }
+        line.split_once('=')?.1.contains("pad:").then_some((section, raw))
+    })
+}
+
+// Groups and overridden lines also need the runtime parser's effective keys.
+fn pad_bindings(cfg: &Config) -> impl Iterator<Item = (&str, u16, &crate::config::Target)> {
+    cfg.sections.iter().flat_map(|s| s.binds.iter().flat_map(move |(key, targets)| {
+        targets.iter().filter_map(move |t| matches!(t.what, crate::config::What::Pad(_)).then_some((s.name.as_str(), *key, t)))
+    }))
 }
 
 fn one_native_section(text: &str) -> Option<Range<usize>> {
@@ -821,7 +858,7 @@ impl Driver {
                 if let Some(&(other, _)) = m.iter().find(|(i, _)| self.app_only[*i]) {
                     ui.ask(Ask {
                         about: About::Taken(row),
-                        title: "This swap would move a native key",
+                        title: if rebind::legacy_pad_row(other) { "Change these keys in the app" } else { "This swap would move a native key" },
                         body: format!("Using {} would also change \"{}\". Choose another key, or close the game and use Bindings in the truekeys app.", name(key), full_name(other, Some(row))),
                         yes: "Choose Another Key",
                         no: "Cancel",
@@ -866,8 +903,13 @@ impl Driver {
     }
 
     fn can_apply(&self, text: &str) -> bool {
-        !self.native_mismatch && native_lines(&self.text).eq(native_lines(text))
-            && same_native(&Config::parse(&self.text).0, &Config::parse(text).0)
+        if self.native_mismatch || !native_lines(&self.text).eq(native_lines(text)) || !pad_lines(&self.text).eq(pad_lines(text)) {
+            return false;
+        }
+        let before = Config::parse(&self.text).0;
+        let after = Config::parse(text).0;
+        let unchanged = pad_bindings(&before).eq(pad_bindings(&after));
+        unchanged && same_native(&before, &after)
     }
 
     /// Only restore a single, unchanged set of native actions. Parse the two
@@ -904,9 +946,10 @@ impl Driver {
     pub fn step(&mut self, ui: &mut Ui, now: u64, accept: bool, down: &dyn Fn(Option<u16>) -> Option<u16>, wheel: i32, letters: &dyn Fn() -> [u8; 26], name: &dyn Fn(u16) -> String) -> Option<Change> {
         if core::mem::take(&mut self.reloaded)
             && (ui.busy() || !ui.answers.is_empty() || ui.todo.iter().any(|d| !matches!(d, Do::Opened))
-                || !self.pending.is_empty() || self.wait.row.is_some())
+                || !self.pending.is_empty() || self.wait.row.is_some() || self.picked.is_some())
         {
             self.wait.stop(now);
+            self.picked = None;
             self.pending.clear();
             self.new = true;
             ui.todo.clear();
@@ -954,6 +997,7 @@ impl Driver {
             match d {
                 Do::Opened => {
                     // A question from the time before is over: its alert is gone.
+                    self.picked = None;
                     if self.wait.row.is_some() {
                         self.wait.stop(now);
                     }
@@ -971,7 +1015,7 @@ impl Driver {
                         ui.ask(Ask {
                             about: About::Told,
                             title: "Restore keys in the app",
-                            body: "The reset would change native keys or replace a section that could not be verified. Close the game and use Bindings in the truekeys app.".to_string(),
+                            body: "The reset would change protected keys or replace a section that could not be verified. Close the game and use Bindings in the truekeys app.".to_string(),
                             yes: "OK",
                             no: "",
                         });
@@ -1026,22 +1070,35 @@ impl Driver {
                     return Some(change);
                 }
                 // Its alert has no buttons, but another mod may take it down.
-                About::Press(_) => self.wait.stop(now),
+                About::Press(_) => {
+                    self.picked = None;
+                    self.wait.stop(now);
+                }
                 _ => {}
             }
         }
         // Losing the foreground or the page is not a release of the key we heard.
         // Check after processing Listen, before sampling any key or wheel notch.
-        if self.wait.row.is_some() && !ui.up(now) {
+        if (self.wait.row.is_some() || self.picked.is_some()) && !ui.up(now) {
+            self.picked = None;
             self.wait.stop(now);
             ui.hush();
+        }
+        if let Some((row, key, last_frame)) = self.picked {
+            if now.saturating_sub(last_frame) >= GONE_MS {
+                self.picked = None;
+                ui.hush();
+            } else if ui.seen_at != Some(last_frame) {
+                self.picked = None;
+                return self.put(ui, row, key, name);
+            }
         }
         match self.wait.step(down, wheel, now) {
             Some(Outcome::Cancelled(row)) => {
                 ui.note(format!("KEYMENU {}: no key chosen", full_name(row, None)));
                 ui.hush();
             }
-            Some(Outcome::Key(row, key)) => return self.put(ui, row, key, name),
+            Some(Outcome::Key(row, key)) => self.picked = ui.seen_at.map(|frame| (row, key, frame)),
             None => {}
         }
         if !self.pending.is_empty() && now.saturating_sub(self.pending_at) >= SETTLE_MS {

@@ -1064,3 +1064,219 @@ fn an_external_native_change_keeps_the_active_file_until_reverted() {
     assert_eq!(p.writes, 1);
     assert_eq!(Config::parse(&p.file).0.mouse.sensitivity, 1.9);
 }
+
+#[test]
+fn the_grate_source_cannot_be_removed_or_added_by_an_ordinary_edit() {
+    let stock = Config::parse(STOCK).0;
+    assert!(crate::grate::available(&stock, &stock.keys()));
+    for extra in ["[foot]\nF24 = JUMP", "[foot]\nF9 = key:F24", "[mouse]\narcade_fire_key = F24"] {
+        let other = format!("{STOCK}\n{extra}\n");
+        let (changed, notes) = Config::parse(&other);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!crate::grate::available(&changed, &changed.keys()));
+        assert_eq!(stock.keybind, changed.keybind);
+        let mut d = Driver::default();
+        assert!(!d.accepts_reload(&stock, &changed), "{extra}");
+        assert!(!d.accepts_reload(&changed, &stock), "{extra}");
+        assert!(d.accepts_reload(&stock, &stock));
+        if !extra.starts_with("[mouse]") {
+            let mut p = Pc::new(&other, US);
+            p.ui.restore_all(false);
+            p.run(3);
+            expect_closed(&p, &other);
+            p.ui.answers.push((About::AllKeys, true));
+            p.run(3);
+            expect_closed(&p, &other);
+        }
+    }
+}
+
+#[test]
+fn legacy_lean_keys_are_app_only_even_when_a_row_is_missing() {
+    for vehicle in ["Lean Forward / Arm Up", "Lean Back / Arm Down"] {
+        let r = row(2, vehicle);
+        for text in [STOCK, "[foot]\nW = MOVE_UD*-1\n"] {
+            let mut p = Pc::new(text, US);
+            assert!(p.key(r).ends_with(" (App)"));
+            p.accept(r);
+            expect_closed(&p, text);
+            assert!(!p.d.capturing(p.now));
+            p.answer(true);
+            p.settle();
+            p.ui.answers.push((About::Swap(vec![(r, code("F8"))]), true));
+            p.run(3);
+            expect_closed(&p, text);
+        }
+    }
+    let mut p = Pc::stock();
+    let left = row(2, "Steer Left");
+    let lean = row(2, "Lean Back / Arm Down");
+    p.accept(left);
+    p.press(p.d.keys[lean].unwrap());
+    assert_eq!(p.alert.as_ref().unwrap().about, About::Taken(left));
+    assert_eq!(p.writes, 0);
+    p.answer(true);
+    p.press(code("F8"));
+    assert_eq!(p.writes, 1);
+    assert_eq!(p.key(left), "F8");
+    assert_eq!(p.d.keys[lean], rebind::keys(STOCK)[lean]);
+}
+
+#[test]
+fn a_reset_cannot_create_drop_or_rewrite_legacy_pad_lines() {
+    let line = STOCK.lines().find(|l| !l.starts_with('#') && l.contains("pad:")).unwrap();
+    let target = line.split_once('=').unwrap().1.trim();
+    for file in [
+        STOCK.replacen(line, "", 1),
+        STOCK.replacen(line, &format!("{line} # keep this exactly"), 1),
+        STOCK.replacen(line, &format!("F7 = {target}"), 1),
+        format!("{STOCK}\n[foot]\nF9 = hold:{target}\n"),
+    ] {
+        let mut p = Pc::new(&file, US);
+        p.ui.restore_all(false);
+        p.run(3);
+        expect_closed(&p, &file);
+        p.answer(true);
+        p.ui.answers.push((About::AllKeys, true));
+        p.run(3);
+        expect_closed(&p, &file);
+        p.answer(true);
+        p.settle();
+        p.ui.want(Do::Set(set("sensitivity"), 170));
+        p.settle();
+        assert_eq!(p.writes, 1);
+        assert_eq!(Config::parse(&p.file).0.mouse.sensitivity, 1.7);
+    }
+
+    // The line defining a group can stay put even when a key that uses it moves.
+    let grouped = format!("{STOCK}\n[groups]\n@legacy = {target}\n[foot]\nF7 = @legacy\n");
+    let p = Pc::new(&grouped, US);
+    assert!(!p.d.can_apply(&grouped.replace("F7 = @legacy", "F9 = @legacy")));
+}
+
+#[test]
+fn the_first_section_after_a_bom_matches_the_runtime_parser() {
+    let text = "\u{feff}[foot]\r\nW = @LS_UP\r\n[groups]\r\n@LS_UP = MOVE_UD*-1\r\n";
+    let mut p = Pc::new(text, US);
+    let forward = row(0, "Move Forward");
+    assert_eq!(p.key(forward), "W");
+    p.accept(forward);
+    p.press(code("F8"));
+    assert_eq!(p.file, text.replace("W =", "F8 ="));
+    assert_eq!(Config::parse(&p.file).0.walk_keys()[0], Some(code("F8")));
+
+    let mut p = Pc::new("\u{feff}[native]\r\nSpace = JUMP", US);
+    assert_eq!(p.key(row(0, "Jump / Climb")), "Space (App)");
+    p.ui.want(Do::Set(set("sensitivity"), 170));
+    p.settle();
+    assert_eq!(p.writes, 1);
+    assert!(p.file.starts_with("\u{feff}[mouse]"));
+    assert!(p.file.ends_with("[native]\r\nSpace = JUMP"));
+
+    let text = "\u{feff}[mouse]\nsensitivity = 1.5\n";
+    let mut p = Pc::new(text, US);
+    p.ui.want(Do::Set(set("sensitivity"), 170));
+    p.settle();
+    assert_eq!(p.file, text.replace("1.5", "1.7"));
+    assert_eq!(Config::parse(&rebind::restored(text, STOCK)).0.mouse.sensitivity, 1.5);
+}
+
+#[test]
+fn a_long_press_does_not_bind_or_toggle_the_overlay_before_release() {
+    for target in [row(0, "Move Forward"), row(5, "Free the Mouse Cursor")] {
+        let mut p = Pc::stock();
+        p.accept(target);
+        p.down = vec![code("F10")];
+        p.run(160);
+        assert_eq!(p.writes, 0);
+        assert!(p.d.capturing(p.now));
+        p.down.clear();
+        p.run(3);
+        assert_eq!(p.writes, 1);
+        assert_eq!(p.d.keys[target], Some(code("F10")));
+        assert!(p.d.capturing(p.now));
+        p.settle();
+        assert!(!p.d.capturing(p.now));
+    }
+}
+
+#[test]
+fn a_stuck_candidate_times_out_without_a_write() {
+    let mut p = Pc::stock();
+    p.accept(row(0, "Move Forward"));
+    p.down = vec![code("F8")];
+    p.run(1_000);
+    assert!(p.alert.is_none());
+    assert!(!p.d.capturing(p.now));
+    assert_eq!(p.writes, 0);
+    assert!(p.file == STOCK);
+}
+
+#[test]
+fn esc_cancels_while_a_candidate_is_held_or_the_opening_click_is_stuck() {
+    for blocked in [true, false] {
+        let mut p = Pc::stock();
+        if blocked {
+            p.down.push(code("Mouse1"));
+        }
+        p.accept(row(0, "Move Forward"));
+        p.down.push(code("F10"));
+        p.run(5);
+        p.down.push(ESC);
+        p.run(4);
+        p.down.pop();
+        p.run(3);
+        assert!(p.alert.is_none());
+        assert!(p.d.capturing(p.now));
+        p.down.clear();
+        p.settle();
+        assert_eq!(p.writes, 0);
+        assert!(!p.d.capturing(p.now));
+    }
+}
+
+#[test]
+fn a_new_key_cannot_be_committed_in_a_closed_pages_grace_period() {
+    for before in [true, false] {
+        let mut p = Pc::stock();
+        p.accept(row(0, "Move Forward"));
+        p.open = before;
+        p.down = vec![code("F8")];
+        p.run(1);
+        p.open = false;
+        p.down.clear();
+        p.run(3);
+        assert!(p.ui.up(p.now), "still inside the stale-screen grace period");
+        assert_eq!(p.writes, 0);
+        p.settle();
+        assert!(!p.d.capturing(p.now));
+        p.open = true;
+        p.ui.opened(&mut Screen(&mut p.alert, &mut p.seen, false));
+        p.run(5);
+        assert!(p.alert.is_none());
+        assert!(p.file == STOCK);
+    }
+}
+
+#[test]
+fn a_wheel_or_tap_needs_one_more_screen_update_before_saving() {
+    let file = STOCK.replacen("WheelUp = VEH_SELECT_PREV_WEAPON", "F9 = VEH_SELECT_PREV_WEAPON", 1);
+    for close in [true, false] {
+        let mut p = Pc::new(&file, US);
+        p.accept(row(2, "Next Weapon"));
+        p.open = !close;
+        p.wheel = 1;
+        p.run(4);
+        assert_eq!(p.writes, usize::from(!close));
+    }
+    let mut p = Pc::stock();
+    p.accept(row(0, "Move Forward"));
+    p.down = vec![code("F8")];
+    p.run(1);
+    p.down.clear();
+    p.run(1);
+    p.ui.lost_focus();
+    p.settle();
+    assert_eq!(p.writes, 0);
+    assert!(p.alert.is_none());
+}

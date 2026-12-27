@@ -2146,8 +2146,7 @@ mod game {
             }
         };
         // A key pressed for the key page is no overlay switch, even the switch's own.
-        let switching = switch_focus && !crate::keymenu::capturing();
-        if let Some(on) = k.overlay.step(k.cfg.overlay_key, switching, overlay_down) {
+        if let Some(on) = k.overlay.page_step(k.cfg.overlay_key, switch_focus, crate::keymenu::capturing(), overlay_down) {
             k.overlay.publish();
             k.log.line(if on { "OVERLAY mode on: the cursor is free, the game gets no keys or clicks" } else { "OVERLAY mode off" });
             if on {

@@ -64,7 +64,8 @@ impl<'a> Doc<'a> {
     fn new(text: &'a str) -> Self {
         let mut d = Doc { lines: text.split_inclusive('\n').collect(), binds: Vec::new(), parents: Vec::new(), options: Vec::new() };
         let mut section = String::new();
-        for (n, raw) in d.lines.iter().enumerate() {
+        for (n, &raw) in d.lines.iter().enumerate() {
+            let raw = if n == 0 { raw.strip_prefix('\u{feff}').unwrap_or(raw) } else { raw };
             let line = raw.split('#').next().unwrap_or("").trim();
             if let Some(h) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 let (name, parent) = h.split_once(':').map_or((h, None), |(a, b)| (a, Some(b.trim())));
@@ -183,6 +184,11 @@ pub fn keys(text: &str) -> Vec<Option<u16>> {
     (0..ROWS.len()).map(|r| key_source(&doc, r).0).collect()
 }
 
+/// These rows would move or recreate the old controller bindings.
+pub fn legacy_pad_row(row: usize) -> bool {
+    marks(row).any(|(_, mark)| mark.starts_with("pad:"))
+}
+
 /// A missing function gets its stock lines from `add`. A function already on a
 /// non-native line in a custom file keeps using that line.
 pub fn page_keys(text: &str, stock: &str) -> (Vec<Option<u16>>, Vec<bool>) {
@@ -192,7 +198,7 @@ pub fn page_keys(text: &str, stock: &str) -> (Vec<Option<u16>>, Vec<bool>) {
         let (key, native) = key_source(&doc, r);
         let adds_native = key.is_none() && !ROWS[r].native.is_empty()
             && key_source(from.get_or_insert_with(|| Doc::new(stock)), r).1;
-        (key, native || adds_native)
+        (key, native || adds_native || legacy_pad_row(r))
     }).unzip()
 }
 
@@ -436,7 +442,8 @@ fn add(text: &str, stock: &str, row: usize, to: u16, ending: &str) -> String {
 
 /// `line` after the last binding of `section` (which the file gets if it has none).
 fn insert(text: &str, section: &str, line: &str) -> String {
-    let lines = text.split_inclusive('\n');
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines = body.split_inclusive('\n');
     let mut current = "";
     let mut header = 0;
     let mut after = None;
@@ -454,6 +461,7 @@ fn insert(text: &str, section: &str, line: &str) -> String {
     // when the player just moved a mouse slider in an older file.
     let before = (after.is_none() && current == "native").then_some(header);
     let mut new = String::with_capacity(text.len() + line.len() + 16);
+    new.push_str(&text[..text.len() - body.len()]);
     for (n, raw) in lines.enumerate() {
         if before == Some(n) {
             let ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
@@ -545,6 +553,7 @@ pub fn restored(text: &str, stock: &str) -> String {
     let settings = |t: &str| -> Vec<(String, String, usize, String)> {
         let mut section = String::new();
         let mut v = Vec::new();
+        let t = t.strip_prefix('\u{feff}').unwrap_or(t);
         for (n, raw) in t.split_inclusive('\n').enumerate() {
             let l = raw.split('#').next().unwrap_or("").trim();
             if let Some(h) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
@@ -578,8 +587,9 @@ pub fn with_mouse(text: &str, name: &str, value: &str) -> String {
     let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
     // Config reads the file in order: the last assignment is the one that takes effect.
     let mut last = None;
-    let mut at = 0;
-    for raw in text.split_inclusive('\n') {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut at = text.len() - body.len();
+    for raw in body.split_inclusive('\n') {
         let l = raw.split('#').next().unwrap_or("").trim();
         if let Some(h) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = h.split(':').next().unwrap_or("").trim();

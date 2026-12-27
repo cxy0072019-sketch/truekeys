@@ -38,6 +38,7 @@ fn capturing() -> bool {
 #[derive(Default)]
 pub struct Switch {
     pressed: Option<u16>,
+    captured: Option<u16>,
     on: bool,
 }
 
@@ -46,6 +47,15 @@ impl Switch {
     // gameplay alias and the game's own native action on every held frame.
     fn active(&self) -> bool {
         self.on || self.pressed.is_some()
+    }
+
+    /// Ignore a press that began in the key prompt until its release, even
+    /// when capture ended because the player left the game or cancelled.
+    pub fn page_step(&mut self, key: Option<u16>, focused: bool, capturing: bool, down: impl Fn(u16) -> bool) -> Option<bool> {
+        if focused && capturing && !self.active() {
+            self.captured = key.filter(|&code| down(code));
+        }
+        self.step(key, focused && !capturing, down)
     }
 
     /// Losing focus is not a release. Wait for a sample of the original key.
@@ -60,8 +70,12 @@ impl Switch {
                     self.pressed = None;
                 }
             } else if let Some(code) = key.filter(|&code| down(code)) {
-                self.on = !self.on;
-                self.pressed = Some(code);
+                if self.captured != Some(code) {
+                    self.on = !self.on;
+                    self.pressed = Some(code);
+                }
+            } else {
+                self.captured = None;
             }
         }
         let active = self.active();
@@ -128,6 +142,30 @@ mod tests {
             assert_eq!(s.step(key, true, |_| true), None);
             assert_eq!(s.exit_key(key), None);
             assert_eq!(s.step(key, true, |_| false), Some(false));
+        }
+    }
+
+    #[test]
+    fn a_captured_overlay_press_waits_for_release_even_across_focus_loss() {
+        for name in ["Mouse4", "F6"] {
+            let key = key_code(name);
+            let mut s = Switch::default();
+            let mut step = |focused: bool, capturing: bool, held: bool| {
+                let down = |_| {
+                    assert!(focused);
+                    held
+                };
+                s.page_step(key, focused, capturing, down)
+            };
+            assert_eq!(step(true, true, true), None);
+            assert_eq!(step(false, true, false), None);
+            assert_eq!(step(false, false, false), None);
+            assert_eq!(step(true, false, true), None);
+            assert_eq!(step(true, false, false), None);
+            assert_eq!(step(true, false, true), Some(true));
+            assert_eq!(step(true, false, false), None);
+            assert_eq!(step(true, false, true), None);
+            assert_eq!(step(true, false, false), Some(false));
         }
     }
 
